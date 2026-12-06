@@ -12,6 +12,7 @@
 // `rpcWasmReceiveBytes` reaches a guest with nowhere to put it.
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -47,6 +48,39 @@ Future<List<int>> _collect(Stream<Uint8List> s, Duration window) async {
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets(
+    'Android supplies secure random bytes before main and refills on the next turn',
+    (_) async {
+      final bridge = await _boot(
+        _guest(
+          invokeMainBody: '''
+      var buffer = new Uint8Array(65540).fill(42);
+      var slice = new Uint32Array(buffer.buffer, 4, 16384);
+      if (crypto.getRandomValues(slice) !== slice || buffer[0] !== 42) throw Error('view');
+      try { crypto.getRandomValues(new Uint8Array(65537)); throw Error('accepted size'); }
+      catch (e) { if (e.name !== 'QuotaExceededError') throw e; }
+      try { crypto.getRandomValues(new Float64Array(1)); throw Error('accepted float'); }
+      catch (e) { if (e.name !== 'TypeMismatchError') throw e; }
+      var second = crypto.getRandomValues(new Uint8Array(65536));
+      if (!second.some((b,i) => b !== buffer[i+4])) throw Error('repeated random block');
+      globalThis.rpcWasmReceiveBytes = function() {
+        _rpcWasmSendBytes(crypto.getRandomValues(new Uint8Array(32)));
+      };
+    ''',
+        ),
+      );
+      addTearDown(bridge.close);
+      final response = bridge.incoming.first.timeout(
+        const Duration(seconds: 10),
+      );
+      await bridge.send(Uint8List.fromList([1]));
+      final bytes = await response;
+      expect(bytes, hasLength(32));
+      expect(bytes.any((b) => b != 0), isTrue);
+    },
+    skip: !Platform.isAndroid,
+  );
 
   testWidgets('frames the guest sends during boot all reach Dart', (_) async {
     final bridge = await _boot(

@@ -72,7 +72,12 @@ final transport = RpcWasmTransport.fromBridge(
 Native backends:
 
 - Android: `androidx.javascriptengine.JavaScriptSandbox`, driven from a
-  coroutine loop; bytes cross as Binder calls.
+  coroutine loop; bytes cross as Binder calls. When the isolate lacks
+  `crypto.getRandomValues`, the bridge supplies bytes from Android's
+  `SecureRandom` for integer typed arrays, including Dart's `Random.secure()`.
+  Each isolate starts with 128 KiB and refills between guest turns once
+  64 KiB remains. Calls over 64 KiB raise `QuotaExceededError`. A guest
+  that exhausts the reserve in one synchronous turn receives `OperationError`.
 - iOS: an offscreen `WKWebView` with a custom `rpc-wasm:` scheme handler. Bytes
   cross as `fetch` calls the handler answers — guest-to-host is a POST, and
   host-to-guest is a long-polled GET.

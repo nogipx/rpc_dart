@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -37,10 +38,12 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private var sandbox: JavaScriptSandbox? = null
     private var sandboxFuture: kotlinx.coroutines.Deferred<JavaScriptSandbox>? = null
     private val messageCounter = AtomicInteger(0)
+    private val secureRandom = SecureRandom()
     private val driverWakers = mutableMapOf<String, CompletableDeferred<Unit>>()
 
     companion object {
         private const val NAMED_DATA_THRESHOLD = 65536
+        private const val ENTROPY_BYTES = 2 * 65536
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -385,6 +388,7 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // 4 so each half is independently decodable base64.
             var _rpcOutboxBudget = 4194304;
             function _rpcWasmDrainOutbox() {
+              if (_rpcRequestEntropy()) return '!';
               if (_rpcWasmOutbox.length === 0) return '';
               var out = [], used = 0;
               while (_rpcWasmOutbox.length > 0) {
@@ -466,6 +470,7 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // is cleaned up below: Dart, told the load failed, never asks for
             // the runtime to be closed.
             registerByteChannel(runtimeId)
+            installEntropySource(isolate)
             isolate.provideNamedData("rpc_wasm_module", wasmBytes)
             val evalResult = withTimeoutOrNull(30_000) {
                 isolate.evaluateJavaScriptAsync(bootScript).await()
@@ -502,6 +507,54 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 "error" to (jsError ?: e.message ?: e.toString()),
             )
         }
+    }
+
+    // JavaScriptSandbox only transfers named data asynchronously. Keep native
+    // random bytes in each isolate for Dart's synchronous Random.secure calls.
+    private suspend fun installEntropySource(isolate: JavaScriptIsolate) {
+        val needed = isolate.evaluateJavaScriptAsync("""
+            var _rpcRequestEntropy = function() { return false; };
+            (function() {
+              if (globalThis.crypto && typeof crypto.getRandomValues === 'function') return 'no';
+              var bytes, offset = 0, pending = false;
+              globalThis._rpcInstallEntropy = function(buffer) {
+                bytes = new Uint8Array(buffer);
+                offset = 0;
+                pending = false;
+              };
+              _rpcRequestEntropy = function() {
+                if (pending || bytes.length - offset > 65536) return false;
+                return pending = true;
+              };
+              var api = globalThis.crypto || (globalThis.crypto = {});
+              api.getRandomValues = function(view) {
+                if (!(view instanceof Uint8Array || view instanceof Uint8ClampedArray ||
+                      view instanceof Int8Array || view instanceof Uint16Array ||
+                      view instanceof Int16Array || view instanceof Uint32Array ||
+                      view instanceof Int32Array || view instanceof BigUint64Array ||
+                      view instanceof BigInt64Array)) {
+                  throw Object.assign(new TypeError('Expected an integer typed array'), {name:'TypeMismatchError'});
+                }
+                var size = view.byteLength;
+                if (size > 65536) throw Object.assign(new Error('Maximum 65536 bytes per call'), {name:'QuotaExceededError'});
+                if (size > bytes.length - offset) throw Object.assign(new Error('Native entropy refill pending'), {name:'OperationError'});
+                new Uint8Array(view.buffer, view.byteOffset, size).set(bytes.subarray(offset, offset + size));
+                bytes.fill(0, offset, offset + size);
+                offset += size;
+                return view;
+              };
+              return 'yes';
+            })()
+        """.trimIndent()).await()
+        if (needed == "yes") refillEntropy(isolate)
+    }
+
+    private suspend fun refillEntropy(isolate: JavaScriptIsolate) {
+        val name = "rpc_random_${messageCounter.getAndIncrement()}"
+        isolate.provideNamedData(name, ByteArray(ENTROPY_BYTES).also(secureRandom::nextBytes))
+        isolate.evaluateJavaScriptAsync(
+            "android.consumeNamedDataAsArrayBuffer('$name').then(function(b) { _rpcInstallEntropy(b); return 'ok'; })"
+        ).await()
     }
 
     // MARK: - Driver loop
@@ -618,6 +671,10 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         while (rounds++ < 64) {
             val raw = isolate.evaluateJavaScriptAsync("_rpcWasmDrainOutbox()").await()
             if (raw.isEmpty()) return
+            if (raw == "!") {
+                refillEntropy(isolate)
+                continue
+            }
 
             for (b64 in raw.split('\n')) {
                 if (b64.isEmpty()) continue
