@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
+// SPDX-License-Identifier: MIT
+import 'dart:math';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import 'package:rpc_dart/rpc_dart.dart';
+import 'package:widlet_host_core/widlet_host_core.dart';
+import 'package:widlet_host_flutter/src/wasm/flutter_wasm_loader.dart';
+
+void main() {
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+  testWidgets('Rust guest calls the real Widlet host vsync responder', (tester) async {
+    final bundle = WidletWasmBundle.fromBytes(
+      metadata: WidletMetadata(widletId: 'rust-probe'),
+      wasmBytes: (await rootBundle.load('assets/guest.wasm')).buffer.asUint8List(),
+      mjsCode: await rootBundle.loadString('assets/guest.mjs'),
+    );
+    final connection = await FlutterWasmLoader(bundle).load();
+    try {
+      final nonce = Random.secure().nextInt(1 << 30).toString();
+      final codec = RpcBinaryCodec<Map<String,dynamic>>(
+        toBytes: RpcCborCodec.encode, fromBytes: RpcCborCodec.decode,
+      );
+      final response = await connection.endpoint.unary<Map<String,dynamic>,Map<String,dynamic>>(
+        serviceName: 'example.RustGuest', methodName: 'Probe',
+        request: {'nonce': nonce}, requestCodec: codec, responseCodec: codec,
+      ).timeout(const Duration(seconds: 15));
+      expect(response['nonce'], nonce);
+      expect(response['firstUs'], isA<int>());
+      expect(response['secondUs'] as int, greaterThan(response['firstUs'] as int));
+    } finally {
+      await connection.dispose();
+    }
+  });
+}

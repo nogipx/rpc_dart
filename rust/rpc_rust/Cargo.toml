@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
+# SPDX-License-Identifier: MIT
+[package]
+name = "rpc_rust"
+description = "Typed Rust RPC contracts and endpoints compatible with rpc_dart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+ciborium.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures.workspace = true
+gloo-timers = { version = "0.3", features = ["futures"] }
+
+[lints]
+workspace = true
