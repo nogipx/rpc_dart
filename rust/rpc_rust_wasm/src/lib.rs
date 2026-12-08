@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 //! A byte bridge between a Rust endpoint and an embedded guest. The runtime
 //! passes channel bytes verbatim. Each side can start RPCs after the handshake.
-use rpc_rust::{Endpoint, Role, Status};
+use rpc_rust::{Endpoint, Role, RpcSecurityPolicy, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 
 /// Runtime-facing ends of the bridge. They can be driven by independent tasks.
@@ -21,8 +21,16 @@ impl RpcWasmTransport {
     }
     /// Begin the v1 handshake while the runtime forwards host and guest bytes.
     pub async fn connect(self, role: Role) -> Result<Endpoint, Status> {
+        self.connect_with_policy(role, RpcSecurityPolicy::default())
+            .await
+    }
+    pub async fn connect_with_policy(
+        self,
+        role: Role,
+        policy: RpcSecurityPolicy,
+    ) -> Result<Endpoint, Status> {
         let (r, w) = tokio::io::split(self.0);
-        Endpoint::connect(r, w, role).await
+        Endpoint::connect_with_policy(r, w, role, policy).await
     }
 }
 impl RpcWasmBridge {

@@ -93,7 +93,18 @@ fn put(out: &mut Vec<u8>, v: &Value, depth: usize) -> Result<(), Status> {
 
 /// Decode exactly one map with the same default item budget as Dart.
 pub fn decode(bytes: &[u8]) -> Result<Document, Status> {
-    decode_with_limit(bytes, 1024 * 1024)
+    decode_with_limit(bytes, ITEM_LIMIT.get())
+}
+thread_local! { static ITEM_LIMIT: std::cell::Cell<usize> = const {std::cell::Cell::new(1024*1024)}; }
+pub(crate) fn with_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ITEM_LIMIT.set(self.0);
+        }
+    }
+    let _reset = Reset(ITEM_LIMIT.replace(limit));
+    f()
 }
 /// Decode using a caller-supplied maximum count of containers, keys, and values.
 pub fn decode_with_limit(bytes: &[u8], items: usize) -> Result<Document, Status> {

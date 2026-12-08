@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
 use crate::{
-    Metadata, Role, Status,
+    Metadata, Role, RpcSecurityPolicy, Status,
     call::{Call, Packet},
     status::encode_message,
     wire::Frame,
@@ -13,10 +13,6 @@ use std::{
 };
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
-const STREAM_BYTES: i64 = 4 * 1024 * 1024;
-const CONNECTION_BYTES: i64 = 64 * 1024 * 1024;
-const STREAM_MESSAGES: i64 = 32;
-const MAX_CALLS: usize = 4096;
 const CONN: &str = "x-rpc-conn-window-update";
 const STREAM: &str = "x-rpc-window-update";
 const MESSAGES: &str = "x-rpc-window-update-messages";
@@ -33,8 +29,12 @@ impl Window {
         self.advertised = true;
         self.balance = self.balance.saturating_add(n).min(cap);
     }
-    fn available(&self) -> bool {
-        !self.advertised || self.balance > 0
+    fn available(&self, seed: Option<usize>) -> bool {
+        if self.advertised {
+            self.balance > 0
+        } else {
+            seed.is_none_or(|n| self.balance.saturating_add(n as i64) > 0)
+        }
     }
     fn spend(&mut self, n: i64) {
         self.balance = self.balance.saturating_sub(n);
@@ -42,6 +42,10 @@ impl Window {
 }
 
 struct Slot {
+    path: String,
+    request_id: Option<String>,
+    budget: Arc<Semaphore>,
+    first_request: bool,
     events: mpsc::Sender<Packet>,
     stop: watch::Sender<Option<Status>>,
     bytes: Window,
@@ -51,14 +55,22 @@ struct Slot {
 }
 #[derive(Default)]
 struct State {
+    violations: usize,
+    stream_grant_seen: bool,
+    grace_expired: bool,
     slots: HashMap<u32, Slot>,
     connection: Window,
-    next: u32,
+    ids: crate::RpcStreamIdManager,
     closed: Option<Status>,
     consumed: HashMap<u32, (i64, i64)>,
 }
 
 pub(crate) struct Connection {
+    pub log: std::sync::RwLock<crate::LogScope>,
+    pub debug_label: std::sync::RwLock<Option<String>>,
+    pub interceptors: crate::RpcInterceptors,
+    pub policy: RpcSecurityPolicy,
+    pub compression: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     pub role: Role,
     pub output: mpsc::Sender<Frame>,
@@ -68,10 +80,18 @@ pub(crate) struct Connection {
     budget: Arc<Semaphore>,
 }
 impl Connection {
-    pub fn new(role: Role, output: mpsc::Sender<Frame>) -> Arc<Self> {
+    pub fn new(role: Role, output: mpsc::Sender<Frame>, policy: RpcSecurityPolicy) -> Arc<Self> {
+        let total = policy
+            .effective_connection_buffer_bytes()
+            .unwrap_or(Semaphore::MAX_PERMITS);
         Arc::new(Self {
+            log: Default::default(),
+            debug_label: Default::default(),
+            interceptors: Default::default(),
+            policy,
+            compression: false.into(),
             state: Mutex::new(State {
-                next: if role == Role::Client { 1 } else { 2 },
+                ids: crate::RpcStreamIdManager::new(role),
                 ..State::default()
             }),
             role,
@@ -79,9 +99,7 @@ impl Connection {
             credit: watch::channel(()).0,
             shutdown: watch::channel(None).0,
             grants_due: Notify::new(),
-            budget: Arc::new(Semaphore::new(
-                (CONNECTION_BYTES + crate::wire::MAX_MESSAGE as i64 + 5) as usize,
-            )),
+            budget: Arc::new(Semaphore::new(total)),
         })
     }
     pub fn insert(
@@ -89,12 +107,20 @@ impl Connection {
         remote: Option<u32>,
         metadata: Metadata,
     ) -> Result<Call, Status> {
+        if let Some(name) = metadata.get("grpc-encoding")
+            && !crate::RpcGrpcCompression::is_supported(name)
+        {
+            return Err(Status::new(
+                12,
+                format!("Unsupported grpc-encoding: {name}"),
+            ));
+        }
         let mut state = self.state.lock().unwrap();
         if let Some(error) = &state.closed {
             return Err(error.clone());
         }
-        if state.slots.len() >= MAX_CALLS {
-            return Err(Status::limit("Too many active RPC calls"));
+        if state.slots.len() >= self.policy.max_active_streams {
+            return Err(Status::at_capacity("Too many active RPC calls"));
         }
         let id = match remote {
             Some(id)
@@ -106,23 +132,17 @@ impl Connection {
                 return Err(Status::invalid("Invalid opening stream ID"));
             }
             Some(id) => id,
-            None => loop {
-                let id = state.next;
-                state.next = if id >= 0x7fff_fffe {
-                    if self.role == Role::Client { 1 } else { 2 }
-                } else {
-                    id + 2
-                };
-                if !state.slots.contains_key(&id) {
-                    break id;
-                }
-            },
+            None => state.ids.generate_id()?,
         };
-        let (events, rx) = mpsc::channel(128);
+        let (events, rx) = mpsc::channel(self.policy.max_buffered_messages_per_stream + 4);
         let (stop, closed) = watch::channel(None);
         state.slots.insert(
             id,
             Slot {
+                path: metadata.path.clone().unwrap_or_default(),
+                request_id: metadata.get("x-request-id").map(str::to_owned),
+                budget: Arc::new(Semaphore::new(self.policy.effective_stream_buffer_bytes())),
+                first_request: false,
                 events,
                 stop,
                 bytes: Window::default(),
@@ -131,10 +151,70 @@ impl Connection {
                 status: None,
             },
         );
+        drop(state);
+        if remote.is_some()
+            && let Some(timeout) = self.policy.half_open_stream_timeout
+        {
+            let weak = Arc::downgrade(self);
+            let mut end = closed.clone();
+            crate::runtime::spawn(async move {
+                tokio::select! {
+                    _=end.changed()=>{},
+                    _=crate::runtime::sleep(timeout)=>if let Some(c)=weak.upgrade() {
+                        let timed_out=c.state.lock().unwrap().slots.get(&id).is_some_and(|s| !s.first_request && end.same_channel(&s.stop.subscribe()));
+                        if timed_out { c.terminate(id,Status::new(4,"Half-open stream timed out")); }
+                    }
+                }
+            });
+        }
         Ok(Call::new(self.clone(), id, metadata, rx, closed))
+    }
+    pub fn matching(
+        &self,
+        service: Option<&str>,
+        method: Option<&str>,
+        request: Option<&str>,
+    ) -> Vec<(u32, watch::Receiver<Option<Status>>)> {
+        let state = self.state.lock().unwrap();
+        state
+            .slots
+            .iter()
+            .filter_map(|(&id, slot)| {
+                let (s, m) = slot.path.trim_start_matches('/').split_once('/')?;
+                (self.role.owns(id)
+                    && service.is_none_or(|v| v == s)
+                    && method.is_none_or(|v| v == m)
+                    && request.is_none_or(|v| Some(v) == slot.request_id.as_deref()))
+                .then(|| (id, slot.stop.subscribe()))
+            })
+            .collect()
+    }
+    pub fn metrics(&self) -> crate::RpcEndpointMetrics {
+        let state = self.state.lock().unwrap();
+        let mut methods = std::collections::BTreeMap::new();
+        let mut pending = 0;
+        let mut buffered = 0;
+        for (&id, slot) in &state.slots {
+            if self.role.owns(id) {
+                pending += 1;
+                *methods.entry(slot.path.clone()).or_default() += 1;
+            }
+            buffered += slot.events.max_capacity() - slot.events.capacity();
+        }
+        crate::RpcEndpointMetrics {
+            is_active: state.closed.is_none(),
+            transport_closed: state.closed.is_some(),
+            debug_label: self.debug_label.read().unwrap().clone(),
+            interceptor_count: self.interceptors.len(),
+            open_streams: state.slots.len(),
+            pending_requests: pending,
+            buffered_messages: buffered,
+            active_methods: methods,
+        }
     }
     pub fn end(&self, id: u32, status: Status) -> bool {
         let mut state = self.state.lock().unwrap();
+        state.ids.release_id(id);
         state.consumed.remove(&id);
         if let Some(slot) = state.slots.remove(&id) {
             slot.stop.send_replace(Some(status));
@@ -149,6 +229,7 @@ impl Connection {
             return;
         }
         s.closed = Some(status.clone());
+        s.ids.release_all();
         for (_, slot) in s.slots.drain() {
             slot.stop.send_replace(Some(status.clone()));
         }
@@ -157,6 +238,12 @@ impl Connection {
     }
     pub async fn emit(&self, frame: Frame) -> Result<(), Status> {
         self.output.send(frame).await.map_err(|_| Status::closed())
+    }
+    pub fn last_issued_id(&self) -> i64 {
+        self.state.lock().unwrap().ids.last_issued_id()
+    }
+    pub fn resume_after(&self, id: i64) {
+        self.state.lock().unwrap().ids.resume_after(id);
     }
     pub fn try_emit(&self, frame: Frame) {
         if self.output.try_send(frame).is_err() {
@@ -175,10 +262,7 @@ impl Connection {
             meta.push("x-rpc-cancellation-reason", encode_message(&status.message));
             meta.push("grpc-status", "1");
         } else {
-            meta.push("grpc-status", status.code.to_string());
-            if !status.message.is_empty() {
-                meta.push("grpc-message", encode_message(&status.message));
-            }
+            meta = status.trailers();
         }
         Frame::meta(id, &meta, true).expect("bounded ASCII status")
     }
@@ -204,6 +288,7 @@ impl Connection {
         mut closed: watch::Receiver<Option<Status>>,
     ) -> Result<(), Status> {
         let mut changed = self.credit.subscribe();
+        let mut grace = None;
         loop {
             // Reserve queue space first. Dropping this future before it enqueues
             // a frame must neither debit credit nor write a partial message.
@@ -214,9 +299,28 @@ impl Connection {
             };
             {
                 let mut state = self.state.lock().unwrap();
-                let pool_ready = state.connection.available();
+                let seed = self.policy.initial_send_window_bytes;
+                let pool_seed = if state.grace_expired && !state.connection.advertised {
+                    None
+                } else {
+                    seed
+                };
+                let stream_seed = if state.grace_expired && !state.stream_grant_seen {
+                    None
+                } else {
+                    seed
+                };
+                let pool_ready = self.policy.flow_control_connection_window_bytes.is_none()
+                    || state.connection.available(pool_seed);
+                let window_enabled = self.policy.flow_control_window_bytes.is_some();
                 let slot = state.slots.get_mut(&frame.id).ok_or_else(Status::closed)?;
-                if pool_ready && slot.bytes.available() && slot.messages.available() {
+                if pool_ready
+                    && (!window_enabled
+                        || (slot.bytes.available(stream_seed)
+                            && slot.messages.available(
+                                stream_seed.map(|_| self.policy.max_buffered_messages_per_stream),
+                            )))
+                {
                     let n = frame.payload.len() as i64;
                     slot.bytes.spend(n);
                     slot.messages.spend(1);
@@ -226,7 +330,20 @@ impl Connection {
                 }
             }
             drop(permit);
-            changed.changed().await.map_err(|_| Status::closed())?;
+            if let Some(duration) = self.policy.initial_send_window_grace
+                && !self.state.lock().unwrap().grace_expired
+            {
+                let deadline = *grace.get_or_insert_with(|| crate::RpcInstant::now() + duration);
+                tokio::select! {
+                    _=crate::runtime::sleep(deadline.saturating_duration_since(crate::RpcInstant::now()))=>{
+                        let mut s=self.state.lock().unwrap();
+                        s.grace_expired=true;self.credit.send_replace(());
+                    }
+                    r=changed.changed()=>r.map_err(|_|Status::closed())?,
+                }
+            } else {
+                changed.changed().await.map_err(|_| Status::closed())?;
+            }
         }
     }
     fn handle_grant(&self, id: u32, meta: &Metadata) -> bool {
@@ -239,15 +356,27 @@ impl Connection {
         let mut state = self.state.lock().unwrap();
         if id == 0 && meta.get(CONN).is_some() {
             if let Some(n) = amount(meta, CONN) {
-                state.connection.grant(n, CONNECTION_BYTES);
+                state.connection.grant(
+                    n,
+                    self.policy
+                        .flow_control_connection_window_bytes
+                        .unwrap_or(i32::MAX as usize) as i64,
+                );
             }
         } else if id != 0 && meta.get(STREAM).is_some() {
+            state.stream_grant_seen = true;
             if let Some(slot) = state.slots.get_mut(&id) {
                 if let Some(n) = amount(meta, STREAM) {
-                    slot.bytes.grant(n, STREAM_BYTES);
+                    slot.bytes.grant(
+                        n,
+                        self.policy
+                            .flow_control_window_bytes
+                            .unwrap_or(i32::MAX as usize) as i64,
+                    );
                 }
                 if let Some(n) = amount(meta, MESSAGES) {
-                    slot.messages.grant(n, 8192);
+                    slot.messages
+                        .grant(n, self.policy.max_buffered_messages_per_stream as i64);
                 }
             }
         } else {
@@ -266,11 +395,19 @@ impl Connection {
         }
         Frame::meta(id, &meta, false).unwrap()
     }
-    pub fn advertise(id: u32) -> Frame {
+    pub fn advertise(&self, id: u32) -> Option<Frame> {
         if id == 0 {
-            Self::grant(0, CONNECTION_BYTES, 0)
+            self.policy
+                .flow_control_connection_window_bytes
+                .map(|n| Self::grant(0, n as i64, 0))
         } else {
-            Self::grant(id, STREAM_BYTES, STREAM_MESSAGES)
+            self.policy.advertised_window_bytes().map(|n| {
+                Self::grant(
+                    id,
+                    n as i64,
+                    self.policy.max_buffered_messages_per_stream as i64,
+                )
+            })
         }
     }
     pub fn consumed(&self, id: u32, bytes: usize, end: bool) {
@@ -281,8 +418,10 @@ impl Connection {
         if s.closed.is_some() {
             return;
         }
-        s.consumed.entry(0).or_default().0 += bytes as i64;
-        if !end && s.slots.contains_key(&id) {
+        if self.policy.flow_control_connection_window_bytes.is_some() {
+            s.consumed.entry(0).or_default().0 += bytes as i64;
+        }
+        if !end && s.slots.contains_key(&id) && self.policy.flow_control_window_bytes.is_some() {
             let (n, messages) = s.consumed.entry(id).or_default();
             *n += bytes as i64;
             *messages += 1;
@@ -305,9 +444,18 @@ impl Connection {
         incoming: &mpsc::Sender<Call>,
     ) -> Result<(), Status> {
         let id = frame.id;
-        let mut metadata = match frame.metadata() {
+        let mut metadata = match frame.metadata(&self.policy, self.role.owns(id)) {
             Ok(m) => m,
             Err(error) => {
+                let close = {
+                    let mut state = self.state.lock().unwrap();
+                    state.violations += 1;
+                    self.policy.close_on_protocol_error
+                        || state.violations >= RpcSecurityPolicy::MAX_POLICY_VIOLATIONS
+                };
+                if close {
+                    return Err(error);
+                }
                 self.reject(id, error).await?;
                 return Ok(());
             }
@@ -318,6 +466,14 @@ impl Connection {
                 return Ok(());
             }
             if meta.path.is_some() {
+                if !self
+                    .policy
+                    .is_acceptable_content_type(meta.get("content-type"))
+                {
+                    self.reject(id, Status::new(3, "Invalid request content-type"))
+                        .await?;
+                    return Ok(());
+                }
                 let call = match self.insert(Some(id), meta.clone()) {
                     Ok(call) => call,
                     Err(error) => {
@@ -331,8 +487,8 @@ impl Connection {
                 {
                     self.deadline(id, call.receiver.closed.clone(), timeout);
                 }
-                if !end {
-                    self.emit(Self::advertise(id)).await?;
+                if !end && let Some(frame) = self.advertise(id) {
+                    self.emit(frame).await?;
                 }
                 if incoming.try_send(call).is_err() {
                     return Ok(());
@@ -364,13 +520,20 @@ impl Connection {
                         slot.status = Some(status);
                     }
                     slot.inbound_done = end;
-                    (slot.events.clone(), slot.status.clone())
+                    if frame.flags & 2 == 0 || end {
+                        slot.first_request = true;
+                    }
+                    (
+                        slot.events.clone(),
+                        slot.status.clone(),
+                        slot.budget.clone(),
+                    )
                 })
         };
         let is_data = frame.flags & 2 == 0;
         let wire_bytes = if is_data { frame.payload.len() } else { 0 };
-        let Some((sink, terminal)) = destination else {
-            if wire_bytes > 0 {
+        let Some((sink, terminal, stream_budget)) = destination else {
+            if wire_bytes > 0 && self.policy.flow_control_connection_window_bytes.is_some() {
                 self.emit(Self::grant(0, wire_bytes as i64, 0)).await?;
             }
             return Ok(());
@@ -381,15 +544,19 @@ impl Connection {
         } else {
             bytes::Bytes::new()
         };
-        let Ok(budget) = self.budget.clone().try_acquire_many_owned(cost as u32) else {
-            self.reject(id, Status::limit("Connection buffer full"))
+        let permits = (
+            self.budget.clone().try_acquire_many_owned(cost as u32),
+            stream_budget.try_acquire_many_owned(cost as u32),
+        );
+        let (Ok(budget), Ok(stream_permit)) = permits else {
+            self.reject(id, Status::limit("RPC receive buffer full"))
                 .await?;
-            if wire_bytes > 0 {
+            if wire_bytes > 0 && self.policy.flow_control_connection_window_bytes.is_some() {
                 self.emit(Self::grant(0, wire_bytes as i64, 0)).await?;
             }
             return Ok(());
         };
-        let packet = Packet::new(self, id, payload, metadata, end, budget);
+        let packet = Packet::new(self, id, payload, metadata, end, (budget, stream_permit));
         if sink.try_send(packet).is_err() {
             self.reject(id, Status::limit("Call buffer full")).await?;
         } else if self.role.owns(id) && end {

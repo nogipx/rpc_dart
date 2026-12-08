@@ -1,10 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
 use crate::{
-    Metadata, Status,
+    Metadata, RpcGrpcCompression, Status,
     connection::Connection,
-    status::decode_message,
-    wire::{Frame, MAX_MESSAGE, message},
+    wire::{Frame, message},
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::{
@@ -20,7 +19,7 @@ pub(crate) struct Packet {
     metadata: Option<Metadata>,
     end: bool,
     credit: usize,
-    budget: Option<OwnedSemaphorePermit>,
+    budget: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 impl Packet {
     pub fn new(
@@ -29,7 +28,7 @@ impl Packet {
         data: Bytes,
         metadata: Option<Metadata>,
         end: bool,
-        budget: OwnedSemaphorePermit,
+        budget: (OwnedSemaphorePermit, OwnedSemaphorePermit),
     ) -> Self {
         Self {
             connection: Arc::downgrade(conn),
@@ -72,9 +71,26 @@ impl Call {
             connection: connection.clone(),
             id,
         });
+        let request_encoding = metadata.get("grpc-encoding").map(str::to_owned);
+        let (send_encoding, receive_encoding) = if connection.role.owns(id) {
+            (request_encoding, None)
+        } else {
+            let response = connection
+                .compression
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then(|| {
+                    RpcGrpcCompression::select_response_encoding(
+                        metadata.get("grpc-accept-encoding"),
+                    )
+                })
+                .flatten();
+            (response, request_encoding)
+        };
         Self {
             metadata,
             sender: MessageSender {
+                encoding: send_encoding,
+                headers_sent: false,
                 connection,
                 id,
                 ended: false,
@@ -82,6 +98,8 @@ impl Call {
                 _guard: guard.clone(),
             },
             receiver: MessageReceiver {
+                chunks_read: 0,
+                encoding: receive_encoding,
                 rx,
                 closed,
                 buffer: BytesMut::new(),
@@ -122,6 +140,8 @@ impl Drop for CallGuard {
 
 /// Outbound request or response messages, in send order.
 pub struct MessageSender {
+    encoding: Option<String>,
+    headers_sent: bool,
     connection: Arc<Connection>,
     pub(crate) id: u32,
     ended: bool,
@@ -145,9 +165,22 @@ impl MessageSender {
     /// Send one binary RPC message. The contract chooses the payload codec.
     pub async fn send(&mut self, bytes: &[u8]) -> Result<(), Status> {
         self.live()?;
+        if !self.connection.role.owns(self.id) && !self.headers_sent && self.encoding.is_some() {
+            let mut metadata = Metadata::default();
+            metadata.push("content-type", "application/grpc");
+            self.headers(metadata).await?;
+        }
         self.connection
             .data(
-                Frame::data(self.id, message(bytes)?, false),
+                Frame::data(
+                    self.id,
+                    message(
+                        bytes,
+                        self.encoding.as_deref(),
+                        self.connection.policy.max_message_length_bytes,
+                    )?,
+                    false,
+                ),
                 self.closed.clone(),
             )
             .await
@@ -160,7 +193,15 @@ impl MessageSender {
         }
         self.connection
             .data(
-                Frame::data(self.id, message(bytes)?, true),
+                Frame::data(
+                    self.id,
+                    message(
+                        bytes,
+                        self.encoding.as_deref(),
+                        self.connection.policy.max_message_length_bytes,
+                    )?,
+                    true,
+                ),
                 self.closed.clone(),
             )
             .await?;
@@ -180,24 +221,67 @@ impl MessageSender {
         Ok(())
     }
     /// Send initial response metadata.
-    pub async fn headers(&mut self, headers: Metadata) -> Result<(), Status> {
+    pub async fn headers(&mut self, mut headers: Metadata) -> Result<(), Status> {
         self.live()?;
-        if self.connection.role.owns(self.id)
+        if self.headers_sent
+            || self.connection.role.owns(self.id)
             || headers.path.is_some()
             || headers.get("grpc-status").is_some()
         {
             return Err(Status::new(3, "Expected response headers"));
         }
+        if let Some(name) = headers.get("grpc-encoding") {
+            if !RpcGrpcCompression::is_supported(name) {
+                return Err(Status::new(12, "Unsupported response grpc-encoding"));
+            }
+            self.encoding = Some(name.into());
+        } else if let Some(name) = &self.encoding {
+            headers.push("grpc-encoding", name);
+        }
         self.connection
-            .emit(Frame::meta(self.id, &headers, false)?)
-            .await
+            .emit(Frame::meta_with_policy(
+                self.id,
+                &headers,
+                false,
+                &self.connection.policy,
+            )?)
+            .await?;
+        self.headers_sent = true;
+        Ok(())
     }
     /// Finish the responder's stream with its gRPC status.
     pub async fn finish(&mut self, status: Status) -> Result<(), Status> {
+        self.finish_with_trailers(status, Metadata::default()).await
+    }
+    pub async fn finish_with_trailers(
+        &mut self,
+        status: Status,
+        mut trailers: Metadata,
+    ) -> Result<(), Status> {
         self.live()?;
         if self.connection.role.owns(self.id) {
             return Err(Status::new(9, "Only a responder sends trailers"));
         }
+        let mut meta = status.trailers_with_limit(self.connection.policy.max_header_value_bytes);
+        trailers.headers.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "grpc-status" | "grpc-message" | "grpc-status-details-bin"
+            )
+        });
+        meta.headers.extend(trailers.headers);
+        let frame = Frame::meta_with_policy(self.id, &meta, true, &self.connection.policy)
+            .or_else(|_| {
+                Frame::meta(
+                    self.id,
+                    &self
+                        .connection
+                        .policy
+                        .status_only(&meta)
+                        .unwrap_or_else(|| Status::new(status.code, "").trailers()),
+                    true,
+                )
+            })?;
         let permit = self
             .connection
             .output
@@ -207,7 +291,7 @@ impl MessageSender {
         if !self.connection.end(self.id, status.clone()) {
             return Err(Status::closed());
         }
-        permit.send(self.connection.terminal(self.id, &status));
+        permit.send(frame);
         self.ended = true;
         Ok(())
     }
@@ -215,11 +299,13 @@ impl MessageSender {
 
 /// Reassembles gRPC messages even when the channel splits or batches them.
 pub struct MessageReceiver {
+    chunks_read: usize,
+    encoding: Option<String>,
     rx: mpsc::Receiver<Packet>,
     pub(crate) closed: watch::Receiver<Option<Status>>,
     _guard: Arc<CallGuard>,
     buffer: BytesMut,
-    buffer_budget: Option<OwnedSemaphorePermit>,
+    buffer_budget: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
     ended: bool,
     /// Most recently received initial metadata.
     pub initial: Option<Metadata>,
@@ -231,21 +317,39 @@ impl MessageReceiver {
     pub async fn recv(&mut self) -> Result<Option<Bytes>, Status> {
         loop {
             if self.buffer.len() >= 5 {
-                match self.buffer[0] {
-                    0 => {}
-                    1 => return Err(Status::new(12, "Compressed messages are unsupported")),
-                    _ => return Err(Status::invalid("Invalid gRPC compression flag")),
-                }
-                let len = u32::from_be_bytes(self.buffer[1..5].try_into().unwrap()) as usize;
-                if len > MAX_MESSAGE {
+                let header = crate::RpcMessageFrame::parse_header(&self.buffer)?;
+                let len = header.message_length;
+                let policy = &self._guard.connection.policy;
+                if len > policy.max_message_length_bytes {
                     return Err(Status::limit("RPC message too large"));
                 }
                 if self.buffer.len() >= 5 + len {
+                    self.chunks_read += 1;
+                    if self.chunks_read > policy.max_messages_per_chunk {
+                        return Err(Status::limit("Too many messages in one chunk"));
+                    }
                     self.buffer.advance(5);
                     if let Some(budget) = &mut self.buffer_budget {
-                        drop(budget.split(5 + len));
+                        drop(budget.0.split(5 + len));
+                        drop(budget.1.split(5 + len));
                     }
-                    return Ok(Some(self.buffer.split_to(len).freeze()));
+                    let bytes = self.buffer.split_to(len).freeze();
+                    if header.is_compressed {
+                        if RpcGrpcCompression::is_identity(self.encoding.as_deref()) {
+                            return Err(Status::invalid(
+                                "Compressed gRPC payload received without grpc-encoding",
+                            ));
+                        }
+                        return Ok(Some(
+                            RpcGrpcCompression::decompress(
+                                &bytes,
+                                self.encoding.as_deref().unwrap(),
+                                policy.max_message_length_bytes,
+                            )?
+                            .into(),
+                        ));
+                    }
+                    return Ok(Some(bytes));
                 }
             }
             if self.ended {
@@ -277,16 +381,21 @@ impl MessageReceiver {
                 if meta.get("grpc-status").is_some() {
                     self.trailers = Some(meta);
                 } else {
+                    if let Some(name) = meta.get("grpc-encoding") {
+                        self.encoding = Some(name.into());
+                    }
                     self.initial = Some(meta);
                 }
             }
             if !packet.data.is_empty() {
+                self.chunks_read = 0;
                 let permit = packet
                     .budget
                     .take()
                     .expect("data packet holds a buffer permit");
                 if let Some(budget) = &mut self.buffer_budget {
-                    budget.merge(permit);
+                    budget.0.merge(permit.0);
+                    budget.1.merge(permit.1);
                 } else {
                     self.buffer_budget = Some(permit);
                 }
@@ -309,20 +418,16 @@ impl MessageReceiver {
 }
 
 pub(crate) fn read_status(meta: &Metadata) -> Option<Status> {
-    let raw = meta.get("grpc-status")?;
-    Some(Status::new(
-        raw.parse().unwrap_or(2),
-        decode_message(meta.get("grpc-message").unwrap_or("")),
-    ))
+    Status::from_trailers(meta)
 }
 pub(crate) fn parse_timeout(s: &str) -> Option<Duration> {
-    let (unit, n) = s.as_bytes().split_last()?;
+    let (unit, n) = s.trim().as_bytes().split_last()?;
     if n.is_empty() || n.len() > 8 || !n.iter().all(u8::is_ascii_digit) {
         return None;
     }
     let n: u64 = std::str::from_utf8(n).ok()?.parse().ok()?;
     Some(match unit {
-        b'n' => Duration::from_nanos(n),
+        b'n' => Duration::from_micros((n / 1000).max(u64::from(n > 0))),
         b'u' => Duration::from_micros(n),
         b'm' => Duration::from_millis(n),
         b'S' => Duration::from_secs(n),

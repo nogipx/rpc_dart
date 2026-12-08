@@ -14,6 +14,23 @@ import 'package:test/test.dart';
 import '../../packages/test/rpc_dart_conformance/test/support/calls.dart';
 import '../../packages/test/rpc_dart_conformance/test/support/contract.dart';
 
+final class _DetailsResponder extends RpcResponderContract {
+  _DetailsResponder() : super('Parity');
+  @override
+  void setup() {
+    addUnaryMethod<Doc, Doc>(
+      methodName: 'Fail',
+      requestCodec: docCodec,
+      responseCodec: docCodec,
+      handler: (request, {context}) async => throw RpcStatusException(
+        RpcStatus.resourceExhausted,
+        'Try again',
+        details: [RpcRetryInfo(const Duration(milliseconds: 250))],
+      ),
+    );
+  }
+}
+
 void main() {
   final peer = File(
     Platform.environment['RPC_DART_RUST_PEER'] ??
@@ -48,9 +65,42 @@ void main() {
             RpcSocketAddress.tcp(InternetAddress.loopbackIPv4, port),
           ),
         };
-        final endpoint = RpcCallerEndpoint(transport: transport);
+        final endpoint = RpcCallerEndpoint(
+          transport: transport,
+          compressionEnabled: true,
+        );
         try {
           final caller = ConformanceCaller(endpoint);
+          expect((await endpoint.ping()).responderTimestamp, isNotNull);
+          final health = await endpoint.unary(
+            serviceName: 'grpc.health.v1.Health',
+            methodName: 'Check',
+            request: const GrpcHealthCheckRequest(),
+            requestCodec: GrpcHealthCheckRequest.codec,
+            responseCodec: GrpcHealthCheckResponse.codec,
+          );
+          expect(health.status, GrpcServingStatus.serving);
+          expect(
+            (await caller.cbor(
+              CallShape.unary,
+              Doc.request(id: 99, items: 700, reply: 900),
+            )).single.items,
+            900,
+          );
+          await expectLater(
+            caller.cbor(
+              CallShape.unary,
+              Doc.request(id: 42, items: 1, reply: 1025),
+            ),
+            throwsA(
+              isA<RpcStatusException>().having(
+                (e) =>
+                    (e.details.single as RpcBadRequest).violations.single.field,
+                'violation',
+                'reply',
+              ),
+            ),
+          );
           await Future.wait([
             for (final shape in CallShape.values)
               for (var i = 1; i <= 8; i++)
@@ -121,7 +171,14 @@ void main() {
     test(
       '$protocol: native Rust caller uses the existing Dart conformance responder',
       () async {
-        final contracts = [ConformanceResponder((_, _, _) {})];
+        final health = GrpcHealthServiceStatus()
+          ..setStatus('', GrpcServingStatus.serving);
+        addTearDown(health.dispose);
+        final contracts = [
+          ConformanceResponder((_, _, _) {}),
+          GrpcHealthCheckContract(health),
+          _DetailsResponder(),
+        ];
         final http = protocol == 'ws'
             ? await HttpServer.bind(InternetAddress.loopbackIPv4, 0)
             : null;

@@ -3,20 +3,33 @@
 #![forbid(unsafe_code)]
 //! Connect a Rust RPC endpoint to an upgraded WebSocket.
 use futures_util::{SinkExt, StreamExt};
-use rpc_rust::{Endpoint, Role, Status};
+use rpc_rust::{Endpoint, Role, RpcSecurityPolicy, Status};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 /// Open a ws:// or wss:// connection. TLS uses the platform trust store.
 pub async fn connect(url: &str) -> Result<Endpoint, Status> {
+    connect_with_policy(url, RpcSecurityPolicy::default()).await
+}
+pub async fn connect_with_policy(url: &str, policy: RpcSecurityPolicy) -> Result<Endpoint, Status> {
     let (ws, _) = tokio_tungstenite::connect_async(url)
         .await
         .map_err(|e| Status::new(14, e.to_string()))?;
-    from_websocket(ws, Role::Client).await
+    from_websocket_with_policy(ws, Role::Client, policy).await
 }
 
 /// Run RPC on an already upgraded WebSocket. The caller owns TLS and HTTP upgrade policy.
 pub async fn from_websocket<S>(socket: WebSocketStream<S>, role: Role) -> Result<Endpoint, Status>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    from_websocket_with_policy(socket, role, RpcSecurityPolicy::default()).await
+}
+pub async fn from_websocket_with_policy<S>(
+    socket: WebSocketStream<S>,
+    role: Role,
+    policy: RpcSecurityPolicy,
+) -> Result<Endpoint, Status>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -58,5 +71,5 @@ where
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), sink.close()).await;
     });
     let (reader, writer) = tokio::io::split(rpc);
-    Endpoint::connect(reader, writer, role).await
+    Endpoint::connect_with_policy(reader, writer, role, policy).await
 }

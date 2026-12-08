@@ -1,0 +1,448 @@
+// SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
+// SPDX-License-Identifier: MIT
+use futures_util::StreamExt;
+use rpc_rust::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+#[test]
+fn log_scopes_filter_enrich_and_redact_before_delivery() {
+    let c = LogController::default();
+    let scope = c.scope("rpc").child("caller");
+    scope.log(RpcLogLevel::Error, || panic!("no output must be lazy"));
+    let ring = Arc::new(RingBufferOutput::new(4));
+    c.add_output(ring.clone());
+    c.set_config(LogConfig {
+        min_level: RpcLogLevel::Warning,
+        scope_levels: [("rpc".into(), RpcLogLevel::Error)].into(),
+        ..Default::default()
+    });
+    c.set_redactor(Some(Arc::new(
+        LogRedactor::new(["token".into()], "[secret]").unwrap(),
+    )));
+    let data = serde_json::json!({"nested":{"token":"one"}});
+    let contextual = scope
+        .with_data(data.as_object().unwrap().clone())
+        .with_context(Some("trace".into()), None);
+    contextual.log(RpcLogLevel::Warning, || panic!("scope threshold applies"));
+    contextual.log(RpcLogLevel::Error, || "token=two".into());
+    let records = ring.entries();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].data["nested"]["token"], "[secret]");
+    assert_eq!(records[0].message, "token=[secret]");
+    assert_eq!(records[0].trace_id.as_deref(), Some("trace"));
+}
+#[tokio::test]
+async fn call_scope_disposes_once_in_reverse_registration_order() {
+    let scope = RpcCallScope::new(Duration::from_secs(1), LogScope::noop());
+    let finished = Arc::new(std::sync::Mutex::new(vec![]));
+    for i in 1..=4 {
+        let finished = finished.clone();
+        scope.on_dispose(move || async move {
+            finished.lock().unwrap().push(i);
+        });
+    }
+    tokio::join!(scope.close(), scope.close());
+    assert_eq!(&*finished.lock().unwrap(), &[4, 3, 2, 1]);
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Note {
+    text: String,
+}
+rpc_contract! { Service("test.v1.Service"){ECHO:Unary("Echo",Note)->Note} }
+
+#[tokio::test]
+async fn existing_caller_survives_transport_replacement_and_host_releases_once() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let host = RpcConnectionHost::new(
+        RpcServerMode::Responder(Arc::new(|r| {
+            let mut s = RpcResponderContract::new();
+            s.add_unary_method(Service::ECHO, |q, _| async move { Ok(q) })?;
+            r.register_service_contract(s)
+        })),
+        Some(1),
+        true,
+        LogScope::noop(),
+    );
+    let connection = RpcClientConnection::new(
+        RpcClientConnectionOptions {
+            backoff: Arc::new(RpcFixedBackoff(Duration::from_millis(1))),
+            ..Default::default()
+        },
+        {
+            let host = host.clone();
+            let released = released.clone();
+            move |_| {
+                let host = host.clone();
+                let released = released.clone();
+                async move {
+                    let (client, server) = Endpoint::pair(Default::default()).await?;
+                    host.serve(
+                        server,
+                        Some("server".into()),
+                        Some(Box::new(move || {
+                            released.fetch_add(1, Ordering::SeqCst);
+                        })),
+                    )?;
+                    Ok(client)
+                }
+            }
+        },
+    );
+    let caller = connection.caller();
+    connection.connect().await;
+    connection.await_online().await.unwrap();
+    assert_eq!(
+        connection
+            .ping()
+            .await
+            .unwrap()
+            .responder_debug_label
+            .as_deref(),
+        Some("server")
+    );
+    assert!(!host.admit(0));
+    let mut changes = connection.subscribe();
+    let (id, _) = host.endpoints().pop().unwrap();
+    assert!(host.release(id));
+    assert!(!host.release(id));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        changes.wait_for(|s| s.successful_connections == 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let request = Note {
+        text: "same handle".into(),
+    };
+    assert_eq!(
+        caller
+            .call_unary(Service::ECHO, &request, RpcContext::default())
+            .await
+            .unwrap(),
+        request
+    );
+    connection.suspend(false).await;
+    assert!(connection.metrics().is_connected && connection.metrics().is_suspended);
+    connection.resume().await.unwrap();
+    host.stop(Some(Duration::from_secs(1))).await;
+    connection.dispose().await;
+    assert_eq!(released.load(Ordering::SeqCst), 2);
+    assert!(host.is_empty());
+    assert!(connection.metrics().is_disposed);
+}
+
+#[tokio::test]
+async fn disconnect_cancels_pending_factory_and_dispose_is_permanent() {
+    let (started, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let connection = RpcClientConnection::new(Default::default(), move |token| {
+        started.send(token).unwrap();
+        std::future::pending()
+    });
+    connection.connect().await;
+    let token = attempts.recv().await.unwrap();
+    connection.disconnect().await;
+    assert!(token.is_cancelled());
+    connection.dispose().await;
+    connection.connect().await;
+    assert_eq!(connection.metrics().connect_attempts, 1);
+}
+
+#[test]
+fn rich_status_preserves_raw_any_and_trailer_precedence() {
+    let status = Status::at_capacity("busy").with_details(vec![
+        RpcErrorDetail::RetryInfo(RpcRetryInfo {
+            delay_micros: 241_023,
+        }),
+        RpcErrorDetail::Raw(RpcRawErrorDetail {
+            type_url: "example/v2".into(),
+            value: vec![4, 5],
+        }),
+    ]);
+    assert_eq!(
+        decode_rpc_status(&encode_rpc_status(&status)).unwrap(),
+        status
+    );
+    let mut m = status.trailers();
+    let first = m
+        .get("grpc-status-details-bin")
+        .unwrap()
+        .trim_end_matches('=')
+        .to_owned();
+    m.set("grpc-status-details-bin", format!(", {first}, ignored"));
+    m.set("grpc-status", "14");
+    m.set("grpc-message", "");
+    let decoded = Status::from_trailers(&m).unwrap();
+    assert_eq!(decoded.code, 14);
+    assert_eq!(decoded.message, "busy");
+    assert_eq!(decoded.details, status.details);
+    m.set("grpc-status-details-bin", "!");
+    assert_eq!(
+        Status::from_trailers(&m).unwrap(),
+        Status::new(14, "Unknown error")
+    );
+}
+
+#[test]
+fn framing_and_accounting_obey_fragmentation_limits_and_reuse() {
+    let policy = RpcSecurityPolicy::default();
+    let frame = RpcMessageFrame::encode(b"abc", false).unwrap();
+    let mut parser = RpcMessageParser::new(policy.clone(), None, false);
+    assert!(parser.push(&frame[..5]).unwrap().is_empty());
+    assert!(parser.holds_partial_frame());
+    assert_eq!(
+        parser.push(&frame[5..]).unwrap(),
+        vec![Bytes::from_static(b"abc")]
+    );
+    let chunk = RpcChannelFrame::encode_data(3, frame.clone(), true).unwrap();
+    let mut data = chunk.to_vec();
+    data.extend_from_slice(&chunk[..8]);
+    let (frames, consumed) = RpcChannelFrame::decode_all(&data.into(), &policy, None).unwrap();
+    assert_eq!(consumed, chunk.len());
+    assert_eq!(frames[0].payload.as_ref(), Some(&frame));
+    let mut ids = RpcStreamIdManager::with_range(Role::Client, 5, Some(2)).unwrap();
+    assert_eq!(ids.generate_id().unwrap(), 5);
+    assert_eq!(ids.generate_id().unwrap(), 1);
+    assert_eq!(ids.generate_id().unwrap(), 3);
+    assert!(ids.generate_id().unwrap_err().is_pushback());
+    ids.release_id(1);
+    assert_eq!(ids.generate_id().unwrap(), 1);
+    let mut ledger = RpcStreamBufferLedger::new(4, 2, Some(6));
+    assert_eq!(ledger.admit(1, 4, 0), RpcBufferAdmission::Admitted);
+    assert_eq!(
+        ledger.admit(3, 3, 1),
+        RpcBufferAdmission::OverflowedConnection
+    );
+    assert_eq!(ledger.admit(3, 0, 1), RpcBufferAdmission::Refused);
+    ledger.forget(3);
+    assert_eq!(ledger.admit(3, 0, 2), RpcBufferAdmission::Admitted);
+    ledger.release(3, 0, 2);
+    assert_eq!(ledger.tracked_streams(), 1);
+    assert_eq!(ledger.total_bytes(), 4);
+    let mut recent = RpcRecentIds::new(2);
+    recent.add(1);
+    recent.remove(1);
+    recent.add(1);
+    recent.add(3);
+    assert!(recent.contains(1));
+    recent.add(5);
+    assert!(!recent.contains(1));
+}
+
+#[test]
+fn policy_map_distinguishes_disabled_windows_from_missing_configuration() {
+    let policy = RpcSecurityPolicy {
+        flow_control_window_bytes: None,
+        initial_send_window_grace: None,
+        half_open_stream_timeout: Some(Duration::from_micros(10)),
+        max_concurrent_handlers: Some(5),
+        ..Default::default()
+    };
+    let map = policy.to_map();
+    assert_eq!(map["initialSendWindowGraceMs"], 0);
+    assert_eq!(map["halfOpenStreamTimeoutMs"], 1);
+    let decoded = RpcSecurityPolicy::from_map(&map);
+    assert_eq!(
+        decoded,
+        RpcSecurityPolicy {
+            half_open_stream_timeout: Some(Duration::from_millis(1)),
+            ..policy
+        }
+    );
+    assert_eq!(
+        RpcSecurityPolicy::from_map(&Default::default()),
+        RpcSecurityPolicy::default()
+    );
+}
+#[test]
+fn gzip_is_per_message_and_bounds_the_expanded_payload() {
+    let large = vec![42; 12000];
+    let payload = RpcGrpcCompression::compress_if_smaller(&large, Some("GZip")).unwrap();
+    assert!(payload.len() < large.len() / 2);
+    assert_eq!(
+        RpcGrpcCompression::decompress(&payload, "gzip", large.len()).unwrap(),
+        large
+    );
+    assert_eq!(
+        RpcGrpcCompression::decompress(&payload, "gzip", large.len() - 1)
+            .unwrap_err()
+            .code,
+        8
+    );
+    assert!(matches!(
+        RpcGrpcCompression::compress_if_smaller(b"small", Some("gzip")).unwrap(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+#[tokio::test]
+async fn context_propagates_deadlines_tokens_and_local_values_without_leaking_credentials() {
+    let now = RpcInstant::now();
+    let clock = Arc::new(std::sync::Mutex::new(now));
+    let read = clock.clone();
+    let token = RpcCancellationToken::new();
+    let key = RpcContextKey::new("tenant");
+    let ctx = RpcContext::default()
+        .with_clock(move || *read.lock().unwrap())
+        .with_trace_id("trace")
+        .with_timeout(Duration::from_secs(8))
+        .with_value(&key, 42)
+        .with_bearer_auth("secret")
+        .with_api_key("another", "Custom-Key")
+        .with_header("client", "widlet")
+        .with_cancellation(token.clone());
+    *clock.lock().unwrap() += Duration::from_secs(2);
+    let forwarded = ctx.forward([], Some(Duration::from_secs(30)));
+    assert_eq!(forwarded.remaining_time(), Some(Duration::from_secs(6)));
+    assert_ne!(ctx.request_id, forwarded.request_id);
+    assert_eq!(forwarded.trace_id, ctx.trace_id);
+    assert_eq!(forwarded.get_value(&key), Some(&42));
+    assert_eq!(forwarded.get_header("CUSTOM-KEY"), None);
+    assert_eq!(forwarded.get_header("authorization"), None);
+    assert_eq!(forwarded.get_header("Client"), Some("widlet"));
+    let clean = ctx.sanitized();
+    token.cancel("leave");
+    assert_eq!(forwarded.cancelled().await.message, "leave");
+    assert!(!clean.is_cancelled());
+    assert!(clean.deadline.is_none());
+}
+#[tokio::test]
+async fn health_watch_preserves_transitions_before_poll_and_finishes_on_dispose() {
+    let store = GrpcHealthServiceStatus::new();
+    let mut watch = store.watch("db".into());
+    store.set_status("db", GrpcServingStatus::Serving);
+    store.set_status("db", GrpcServingStatus::Serving);
+    store.clear_status("db");
+    store.dispose();
+    let mut observed = vec![];
+    while let Some(v) = watch.next().await {
+        observed.push(v.unwrap().status);
+    }
+    assert_eq!(
+        observed,
+        [
+            GrpcServingStatus::ServiceUnknown,
+            GrpcServingStatus::Serving,
+            GrpcServingStatus::ServiceUnknown
+        ]
+    );
+}
+#[tokio::test]
+async fn retry_rate_limit_and_circuit_breaker_run_at_the_normal_endpoint() {
+    let (client, mut server) = Endpoint::pair(Default::default()).await.unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let mut contract = RpcResponderContract::new();
+    contract
+        .add_unary_method(Service::ECHO, move |note, _| {
+            let attempt = calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if attempt == 0 {
+                    Err(Status::new(14, "temporary"))
+                } else {
+                    Ok(note)
+                }
+            }
+        })
+        .unwrap();
+    let mut service = RpcResponderEndpoint::new();
+    service.register_service_contract(contract).unwrap();
+    let task = tokio::spawn(async move { service.serve(&mut server).await });
+    let caller = client.caller();
+    caller.interceptors().add(Arc::new(RpcRetryInterceptor {
+        backoff: Arc::new(RpcFixedBackoff(Duration::ZERO)),
+        ..Default::default()
+    }));
+    let note = Note {
+        text: "hello".into(),
+    };
+    assert_eq!(
+        caller
+            .call_unary(Service::ECHO, &note, Default::default())
+            .await
+            .unwrap(),
+        note
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 2);
+    caller.interceptors().clear();
+    let breaker = Arc::new(RpcCircuitBreakerInterceptor::new(
+        1,
+        Duration::from_secs(20),
+    ));
+    caller.interceptors().add(breaker.clone());
+    caller.interceptors().add(Arc::new(
+        RpcRateLimitInterceptor::new(RpcRateLimitOptions {
+            global: Some(RpcRateLimit::TokenBucket {
+                burst: 1,
+                max: 1,
+                window: Duration::from_secs(60),
+            }),
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    caller
+        .call_unary(Service::ECHO, &note, Default::default())
+        .await
+        .unwrap();
+    assert!(
+        caller
+            .call_unary(Service::ECHO, &note, Default::default())
+            .await
+            .unwrap_err()
+            .is_pushback()
+    );
+    assert_eq!(breaker.state(), RpcCircuitBreakerState::Open);
+    assert_eq!(
+        caller
+            .call_unary(Service::ECHO, &note, Default::default())
+            .await
+            .unwrap_err()
+            .code,
+        14
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    drop(client);
+    let _ = task.await;
+}
+#[tokio::test]
+async fn security_policy_reaches_the_typed_decoder_and_endpoint_survives_refusal() {
+    let policy = RpcSecurityPolicy {
+        max_decoded_items: 2,
+        ..Default::default()
+    };
+    let (client, mut server) = Endpoint::pair(policy).await.unwrap();
+    server.set_debug_label(Some("Rust host".into()));
+    let mut service = RpcResponderEndpoint::new();
+    let mut contract = RpcResponderContract::new();
+    contract
+        .add_unary_method(Service::ECHO, |n, _| async move { Ok(n) })
+        .unwrap();
+    service.register_service_contract(contract).unwrap();
+    let task = tokio::spawn(async move { service.serve(&mut server).await });
+    let caller = client.caller();
+    assert_eq!(
+        caller
+            .call_unary(
+                Service::ECHO,
+                &Note { text: "x".into() },
+                Default::default()
+            )
+            .await
+            .unwrap_err()
+            .code,
+        8
+    );
+    let pong = caller.ping(Default::default()).await.unwrap();
+    assert_eq!(pong.responder_debug_label.as_deref(), Some("Rust host"));
+    assert!(pong.responder_timestamp.is_some());
+    drop(client);
+    let _ = task.await;
+}

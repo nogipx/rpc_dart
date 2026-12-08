@@ -17,6 +17,20 @@ pub async fn sleep(duration: Duration) {
 }
 #[cfg(target_arch = "wasm32")]
 pub async fn sleep(duration: Duration) {
+    // Keep the JavaScript timer on its event loop. The receiver can also be
+    // used by middleware shared with the native runtime.
+    let (mut done, wake) = tokio::sync::oneshot::channel();
+    spawn(async move {
+        tokio::select! {
+            _ = done.closed() => {}
+            _ = local_sleep(duration) => { let _ = done.send(()); }
+        }
+    });
+    let _ = wake.await;
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn local_sleep(duration: Duration) {
     let mut ms =
         duration.as_millis() + u128::from(!duration.subsec_nanos().is_multiple_of(1_000_000));
     while ms > 0 {

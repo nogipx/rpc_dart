@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
-use crate::{Call, Client, MessageReceiver, Metadata, RpcCodec, Status};
+use crate::{
+    Bytes, Client, MessageReceiver, RpcCallDirection, RpcCallInfo, RpcCodec, RpcContext,
+    RpcInterceptors, RpcMethodType, RpcPayload, Status,
+};
 use futures_util::future::{AbortHandle, abortable};
 use futures_util::{Stream, StreamExt, stream};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{marker::PhantomData, pin::Pin, time::Duration};
-use tokio::sync::watch;
+use std::{marker::PhantomData, pin::Pin, sync::Arc};
 
 pub struct Unary;
 pub struct ClientStreaming;
@@ -76,48 +78,6 @@ macro_rules! rpc_contract {
     };
 }
 
-/// User metadata, deadline, and the lifetime of an incoming call.
-#[derive(Clone, Default)]
-pub struct RpcContext {
-    pub metadata: Metadata,
-    closed: Option<watch::Receiver<Option<Status>>>,
-}
-impl RpcContext {
-    pub(crate) fn incoming(call: &Call) -> Self {
-        Self {
-            metadata: call.metadata.clone(),
-            closed: Some(call.receiver.closed.clone()),
-        }
-    }
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        let micros = timeout.as_micros();
-        let (n, suffix) = [
-            (micros, "u"),
-            (timeout.as_millis(), "m"),
-            (timeout.as_secs() as u128, "S"),
-            (u128::from(timeout.as_secs() / 60), "M"),
-            (u128::from(timeout.as_secs() / 3600), "H"),
-        ]
-        .into_iter()
-        .find(|(n, _)| *n < 100_000_000)
-        .unwrap_or((99_999_999, "H"));
-        self.metadata.headers.retain(|(k, _)| k != "grpc-timeout");
-        self.metadata.push("grpc-timeout", format!("{n}{suffix}"));
-        self
-    }
-    /// Resolves when the peer cancels, the deadline expires or the connection closes.
-    pub async fn cancelled(&self) -> Status {
-        let Some(mut closed) = self.closed.clone() else {
-            return std::future::pending().await;
-        };
-        let status = closed.wait_for(Option::is_some).await;
-        status
-            .ok()
-            .and_then(|v| v.clone())
-            .unwrap_or_else(Status::closed)
-    }
-}
-
 pub type RpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 struct Pump(AbortHandle);
 impl Drop for Pump {
@@ -126,41 +86,104 @@ impl Drop for Pump {
     }
 }
 
-fn messages<T: Send + 'static>(
-    receiver: MessageReceiver,
+pub(crate) fn incoming_messages(receiver: MessageReceiver) -> RpcStream<Bytes> {
+    Box::pin(stream::try_unfold(receiver, |mut rx| async move {
+        Ok(rx.recv().await?.map(|bytes| (bytes, rx)))
+    }))
+}
+pub(crate) fn decode<T>(codec: RpcCodec<T>, bytes: &[u8], limit: usize) -> Result<T, Status> {
+    crate::cbor::with_limit(limit, || (codec.decode)(bytes))
+}
+pub(crate) fn decoded<T: Send + 'static>(
+    s: RpcStream<Bytes>,
     codec: RpcCodec<T>,
-    pump: Option<Pump>,
+    limit: usize,
 ) -> RpcStream<T> {
-    Box::pin(stream::try_unfold(
-        (receiver, pump),
-        move |(mut rx, pump)| async move {
-            Ok(match rx.recv().await? {
-                Some(b) => Some(((codec.decode)(&b)?, (rx, pump))),
-                None => None,
-            })
-        },
-    ))
+    Box::pin(s.map(move |bytes| decode(codec, &bytes?, limit)))
 }
-pub(crate) fn requests<T: Send + 'static>(rx: MessageReceiver, codec: RpcCodec<T>) -> RpcStream<T> {
-    messages(rx, codec, None)
-}
-
-/// Typed caller for all four RPC shapes on an established endpoint.
 #[derive(Clone)]
-pub struct RpcCallerEndpoint(pub(crate) Client);
+enum ClientSource {
+    Fixed(Client),
+    Managed(tokio::sync::watch::Receiver<Option<Client>>),
+}
+#[derive(Clone)]
+pub struct RpcCallerEndpoint {
+    source: ClientSource,
+    interceptors: RpcInterceptors,
+}
 impl RpcCallerEndpoint {
+    pub(crate) fn fixed(client: Client) -> Self {
+        Self {
+            interceptors: client.0.interceptors.clone(),
+            source: ClientSource::Fixed(client),
+        }
+    }
+    pub(crate) fn managed(client: tokio::sync::watch::Receiver<Option<Client>>) -> Self {
+        Self {
+            interceptors: RpcInterceptors::default(),
+            source: ClientSource::Managed(client),
+        }
+    }
+    pub(crate) fn client(&self) -> Result<Client, Status> {
+        match &self.source {
+            ClientSource::Fixed(client) => Ok(client.clone()),
+            ClientSource::Managed(rx) => rx
+                .borrow()
+                .clone()
+                .ok_or_else(|| Status::new(14, "No active connection")),
+        }
+    }
+    pub fn interceptors(&self) -> &RpcInterceptors {
+        &self.interceptors
+    }
+    fn limit(&self) -> usize {
+        self.client().map_or_else(
+            |_| crate::RpcSecurityPolicy::default().max_decoded_items,
+            |c| c.0.policy.max_decoded_items,
+        )
+    }
+    async fn dispatch(
+        &self,
+        path: &str,
+        kind: RpcMethodType,
+        ctx: RpcContext,
+        input: RpcPayload,
+    ) -> Result<RpcPayload, Status> {
+        let endpoint = self.clone();
+        let call = RpcCallInfo {
+            path: path.into(),
+            direction: RpcCallDirection::Outbound,
+            method_type: kind,
+            context: ctx,
+        };
+        self.interceptors()
+            .run(
+                call,
+                input,
+                Arc::new(move |info, input| {
+                    let client = endpoint.client();
+                    Box::pin(async move { transport_call(client?, info, input).await })
+                }),
+            )
+            .await
+    }
     pub async fn call_unary<Q, R>(
         &self,
         m: RpcMethod<Q, R, Unary>,
         request: &Q,
         ctx: RpcContext,
     ) -> Result<R, Status> {
-        (m.response.decode)(
-            &self
-                .0
-                .unary(m.path, &(m.request.encode)(request)?, ctx.metadata)
-                .await?,
-        )
+        let response = self
+            .dispatch(
+                m.path,
+                RpcMethodType::Unary,
+                ctx,
+                RpcPayload::One((m.request.encode)(request)?.into()),
+            )
+            .await?
+            .into_one()
+            .await?;
+        decode(m.response, &response, self.limit())
     }
     pub async fn call_server_stream<Q, R: Send + 'static>(
         &self,
@@ -168,9 +191,15 @@ impl RpcCallerEndpoint {
         request: &Q,
         ctx: RpcContext,
     ) -> Result<RpcStream<R>, Status> {
-        let mut call = self.0.open(m.path, ctx.metadata).await?;
-        call.sender.send_last(&(m.request.encode)(request)?).await?;
-        Ok(messages(call.receiver, m.response, None))
+        let response = self
+            .dispatch(
+                m.path,
+                RpcMethodType::ServerStreaming,
+                ctx,
+                RpcPayload::One((m.request.encode)(request)?.into()),
+            )
+            .await?;
+        Ok(decoded(response.into_stream(), m.response, self.limit()))
     }
     pub async fn call_client_stream<Q: Send + 'static, R: Send + 'static>(
         &self,
@@ -178,16 +207,15 @@ impl RpcCallerEndpoint {
         requests: impl Stream<Item = Q> + Send + 'static,
         ctx: RpcContext,
     ) -> Result<R, Status> {
-        let mut replies = self.streaming(m, requests, ctx).await?;
-        let reply = replies
-            .next()
-            .await
-            .transpose()?
-            .ok_or_else(|| Status::invalid("Expected one response"))?;
-        if replies.next().await.transpose()?.is_some() {
-            return Err(Status::invalid("Expected only one response"));
-        }
-        Ok(reply)
+        let requests = RpcPayload::Stream(Box::pin(
+            requests.map(move |q| (m.request.encode)(&q).map(Bytes::from)),
+        ));
+        let response = self
+            .dispatch(m.path, RpcMethodType::ClientStreaming, ctx, requests)
+            .await?
+            .into_one()
+            .await?;
+        decode(m.response, &response, self.limit())
     }
     pub async fn call_bidirectional_stream<Q: Send + 'static, R: Send + 'static>(
         &self,
@@ -195,36 +223,55 @@ impl RpcCallerEndpoint {
         requests: impl Stream<Item = Q> + Send + 'static,
         ctx: RpcContext,
     ) -> Result<RpcStream<R>, Status> {
-        self.streaming(m, requests, ctx).await
+        let requests = RpcPayload::Stream(Box::pin(
+            requests.map(move |q| (m.request.encode)(&q).map(Bytes::from)),
+        ));
+        let response = self
+            .dispatch(m.path, RpcMethodType::Bidirectional, ctx, requests)
+            .await?;
+        Ok(decoded(response.into_stream(), m.response, self.limit()))
     }
-    async fn streaming<Q: Send + 'static, R: Send + 'static, S>(
-        &self,
-        m: RpcMethod<Q, R, S>,
-        requests: impl Stream<Item = Q> + Send + 'static,
-        ctx: RpcContext,
-    ) -> Result<RpcStream<R>, Status> {
-        let call = self.0.open(m.path, ctx.metadata).await?;
-        let conn = self.0.0.clone();
-        let mut closed = call.receiver.closed.clone();
-        let mut sender = call.sender;
-        let id = sender.id;
-        let encode = m.request.encode;
-        let (task, abort) = abortable(async move {
-            let pump = async {
-                tokio::pin!(requests);
-                while let Some(q) = requests.next().await {
-                    sender.send(&encode(&q)?).await?;
+}
+async fn transport_call(
+    client: Client,
+    info: RpcCallInfo,
+    input: RpcPayload,
+) -> Result<RpcPayload, Status> {
+    let mut call = info.context.open(&client, &info.path).await?;
+    let pump = match input {
+        RpcPayload::One(bytes) => {
+            call.sender.send_last(&bytes).await?;
+            None
+        }
+        RpcPayload::Stream(mut requests) => {
+            let conn = client.0.clone();
+            let mut closed = call.receiver.closed.clone();
+            let mut sender = call.sender;
+            let id = sender.id;
+            let (task, abort) = abortable(async move {
+                let send = async {
+                    while let Some(bytes) = requests.next().await {
+                        sender.send(&bytes?).await?;
+                    }
+                    sender.half_close().await
+                };
+                tokio::select! {
+                    _=closed.wait_for(Option::is_some)=>{},
+                    result=send=>if let Err(status)=result{conn.terminate(id,status);}
                 }
-                sender.half_close().await
-            };
-            tokio::select! {
-                _=closed.wait_for(Option::is_some)=>{},
-                result=pump=>if let Err(status)=result {conn.terminate(id,status);}
-            }
-        });
-        crate::runtime::spawn(async move {
-            let _ = task.await;
-        });
-        Ok(messages(call.receiver, m.response, Some(Pump(abort))))
+            });
+            crate::runtime::spawn(async move {
+                let _ = task.await;
+            });
+            Some(Pump(abort))
+        }
+    };
+    if !info.method_type.streams_responses() {
+        return Ok(RpcPayload::One(call.receiver.unary().await?));
     }
+    let stream = incoming_messages(call.receiver).map(move |message| {
+        let _keep_alive = &pump;
+        message
+    });
+    Ok(RpcPayload::Stream(Box::pin(stream)))
 }

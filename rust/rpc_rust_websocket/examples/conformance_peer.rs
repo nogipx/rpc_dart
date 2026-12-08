@@ -3,8 +3,9 @@
 //! Stdio peer for the Dart transport conformance contract.
 use futures_util::{StreamExt, stream};
 use rpc_rust::{
-    Endpoint, Role, RpcCallerEndpoint, RpcContext, RpcResponderContract, RpcResponderEndpoint,
-    Status, rpc_contract,
+    Endpoint, GrpcHealthCheckContract, GrpcHealthCheckRequest, GrpcHealthServiceStatus,
+    GrpcServingStatus, Role, RpcBadRequest, RpcCallerEndpoint, RpcContext, RpcErrorDetail,
+    RpcFieldViolation, RpcResponderContract, RpcResponderEndpoint, Status, rpc_contract,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -40,7 +41,14 @@ fn request(id: i64) -> Request {
 }
 fn answer(q: Request) -> Result<Reply, Status> {
     if q.reply > 1024 {
-        return Err(Status::new(3, "Reply size out of range"));
+        return Err(Status::new(3, "Reply size out of range").with_details(vec![
+            RpcErrorDetail::BadRequest(RpcBadRequest {
+                violations: vec![RpcFieldViolation {
+                    field: "reply".into(),
+                    description: "Must be at most 1024".into(),
+                }],
+            }),
+        ]));
     }
     Ok(Reply {
         id: q.id,
@@ -63,12 +71,46 @@ fn responders() -> Result<RpcResponderEndpoint, Status> {
     })?;
     let mut endpoint = RpcResponderEndpoint::new();
     endpoint.register_service_contract(c)?;
+    let health = GrpcHealthServiceStatus::new();
+    health.set_status("", GrpcServingStatus::Serving);
+    endpoint.register_service_contract(GrpcHealthCheckContract::contract(health))?;
     Ok(endpoint)
 }
 async fn check_dart(client: RpcCallerEndpoint) -> Result<(), Status> {
     let first = request(11);
     let second = request(12);
     let ctx = RpcContext::default;
+    assert!(client.ping(ctx()).await?.responder_timestamp.is_some());
+    let health = client
+        .call_unary(
+            GrpcHealthCheckContract::CHECK,
+            &GrpcHealthCheckRequest::default(),
+            ctx(),
+        )
+        .await?;
+    assert_eq!(health.status, GrpcServingStatus::Serving);
+    let details = client
+        .call_unary(
+            rpc_rust::RpcMethod::<Request, Reply, rpc_rust::Unary>::new("/Parity/Fail"),
+            &request(414),
+            ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(details.retry_info().unwrap().delay_micros, 250_000);
+    let large = Request {
+        id: 100,
+        reply: 900,
+        items: vec![Empty {}; 700],
+    };
+    assert_eq!(
+        client
+            .call_unary(Conformance::UNARY, &large, ctx())
+            .await?
+            .items
+            .len(),
+        900
+    );
     let responses = tokio::try_join!(
         client.call_unary(Conformance::UNARY, &first, ctx()),
         client.call_unary(Conformance::UNARY, &second, ctx())
@@ -143,6 +185,7 @@ async fn run() -> Result<(), Status> {
     } else {
         Endpoint::connect(tokio::io::stdin(), tokio::io::stdout(), role).await?
     };
+    endpoint.set_compression_enabled(true);
     if client {
         return check_dart(endpoint.caller()).await;
     }

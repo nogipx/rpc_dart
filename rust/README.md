@@ -69,4 +69,19 @@ cargo build --locked --manifest-path rust/Cargo.toml -p rpc_rust_websocket --exa
 fvm dart test rust/interop/interop_test.dart
 ```
 
-The interoperability suite uses real Dart endpoints over stdio, TCP and WebSocket. Both languages exercise unary, client-streaming, server-streaming and bidirectional calls. The mobile test returns a per-run nonce and two increasing Flutter timestamps, so success requires a Rust-initiated RPC back into the host. This workspace implements channel protocol v1 with identity message encoding. HTTP/2, compression negotiation, and the Dart resilience and observability APIs are outside its current coverage.
+The interoperability suite uses real Dart endpoints over stdio, TCP and WebSocket. In each direction it exercises unary, client-streaming, server-streaming and bidirectional calls, endpoint ping, protobuf health checks, rich status details and compressible requests. The mobile test returns a per-run nonce and two increasing Flutter timestamps, so success requires a Rust-initiated RPC back into the host.
+
+## Core compatibility
+
+The reference surface is the published [Dart API inventory](../docs/api/rpc_dart.txt). A service uses the same wire name, request and response representation, and call shape in both languages. Rust represents a contract with typed methods, and uses futures, streams and `Result<T, Status>` for completion and errors.
+
+| Area | Rust entry points | Evidence |
+| --- | --- | --- |
+| Contracts and channel transport | `rpc_contract!`, `RpcMethod::with_codecs`, `RpcPeerEndpoint`, `RpcResponderContract`, `RpcCallerEndpoint`, `RpcChannelFrame` | [Dart interoperability suite](interop/interop_test.dart) and [Rust endpoint tests](rpc_rust/tests/parity.rs) |
+| Encoding and status | CBOR, binary codecs, protobuf reader/writer, gzip negotiation, `Status::with_details`, `RpcGrpcCompression`, `RpcMessageParser` | Cross-language health, field violations and retry details, and [framing and gzip tests](rpc_rust/tests/core_features.rs) |
+| Context and lifecycle | `RpcContext`, typed context keys, credential forwarding rules, cancellation, deadlines, LIFO call scope, `RpcConnectionHost` and draining | Context, scope, connection replacement and release tests |
+| Middleware and resilience | `RpcInterceptors`, lifecycle observers, retries, rate limits, circuit breaker, `RpcClientConnection` with backoff, suspend/resume and heartbeat | Native tests exercise the normal endpoint, live transport replacement, factory cancellation and stable caller handles |
+| Diagnostics and limits | Endpoint ping, method/request cancellation, health checks and watches, structured logs and spans, `RpcSecurityPolicy`, stream and connection accounting | Bidirectional ping, native health watch, log redaction, policy-map and limit tests |
+| Embedded WebAssembly | `RpcWasmGuest`, `RpcWasmTransport`, Widlet bundle builder | [Mobile integration test](rpc_rust_wasm/examples/widlet_mobile_test.dart.in) |
+
+Full parity with the frozen Dart API is still open. In particular, the Dart API includes direct-object in-memory calls, embeddable stream routers and broadcast bridges, and native socket adapters. Diagnostic snapshots, logging formats, and middleware behavior also need member-by-member comparison. The table records the specific paths covered by tests. The Dart generator, framework, HTTP/2 transport and higher-level packages have their own APIs outside the core inventory.
