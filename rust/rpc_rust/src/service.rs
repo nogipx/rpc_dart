@@ -143,10 +143,8 @@ impl RpcPeerContract {
     ) -> Result<Self, Status> {
         let mut caller = RpcCallerContract::new(service_name, endpoint)?;
         caller.service.kind = RpcServiceKind::Peer;
-        Ok(Self {
-            caller,
-            responder: RpcResponderContract::new(),
-        })
+        let responder = RpcResponderContract::named(caller.service.name.clone())?;
+        Ok(Self { caller, responder })
     }
     pub fn register(
         self,

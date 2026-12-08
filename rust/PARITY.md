@@ -8,7 +8,7 @@ The [cross-language suite](interop/interop_test.dart) runs calls in both directi
 
 `IRpcContract`, `RpcService`, `RpcServiceKind`, `RpcMethod`, `RpcMethodType`, `RpcCallerContract`, `RpcResponderContract`, `RpcPeerContract`, `RpcRemoved`.
 
-Define static typed methods with `rpc_contract!` or construct them at runtime with `RpcService`. Register and remove services on a running endpoint using `RpcServiceRegistry`. A removed Dart method is a generator feature. In Rust, mark the application method `#[deprecated]` and omit its wire registration.
+Define static typed methods with `rpc_contract!` or construct them at runtime with `RpcService`. Register and remove services on a running endpoint using `RpcServiceRegistry`. A named contract reserves its service even with zero methods. Duplicate registrations fail atomically, and in-flight calls retain their original handler. A removed Dart method is a generator feature. In Rust, mark the application method `#[deprecated]` and omit its wire registration.
 
 ## Caller, responder and peer endpoints
 

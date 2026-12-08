@@ -249,6 +249,41 @@ async fn coalescer_preserves_order_and_backlog_forwards_all_bytes() {
 }
 
 #[tokio::test]
+async fn registration_reserves_the_service_name_and_rolls_back_the_whole_contract() {
+    let (endpoint, _peer) = Endpoint::pair(Default::default()).await.unwrap();
+    let responder = RpcResponderEndpoint::new();
+    let registry = responder.registry();
+    registry
+        .register(RpcResponderContract::named("Existing").unwrap())
+        .unwrap();
+    let mut group = RpcResponderContract::new();
+    for path in ["/New/Echo", "/Existing/Other"] {
+        group
+            .add_unary_method(
+                RpcMethod::<RpcInt, RpcInt, Unary>::new(path),
+                |v, _| async move { Ok(v) },
+            )
+            .unwrap();
+    }
+    assert_eq!(registry.register(group.clone()).unwrap_err().code, 13);
+    let metrics = responder.responder_metrics(&endpoint.caller());
+    assert_eq!(metrics.contract_keys, ["Existing"]);
+    assert_eq!(metrics.registered_methods, 0);
+    registry.unregister("Existing");
+    registry.register(group).unwrap();
+    assert_eq!(registry.method_paths(), ["/Existing/Other", "/New/Echo"]);
+    let mut named = RpcResponderContract::named("Only").unwrap();
+    assert!(
+        named
+            .add_unary_method(
+                RpcMethod::<RpcInt, RpcInt, Unary>::new("/Other/Echo"),
+                |v, _| async move { Ok(v) }
+            )
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn dynamic_service_names_reach_registered_contract_and_metrics() {
     let name = "app.v1.Notes".to_owned();
     let (client, mut peer) = Endpoint::pair(Default::default()).await.unwrap();

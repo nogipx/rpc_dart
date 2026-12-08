@@ -19,18 +19,38 @@ struct Method {
     kind: RpcMethodType,
     invoke: Handler,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct RpcResponderContract {
+    service_name: Option<String>,
     methods: HashMap<String, Method>,
 }
 impl RpcResponderContract {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn named(service: impl Into<String>) -> Result<Self, Status> {
+        let service = crate::RpcService::new(service).map_err(|e| Status::new(13, e.message))?;
+        Ok(Self {
+            service_name: Some(service.name),
+            methods: Default::default(),
+        })
+    }
+    pub fn service_name(&self) -> Option<&str> {
+        self.service_name.as_deref()
+    }
     fn register(&mut self, path: &str, kind: RpcMethodType, invoke: Handler) -> Result<(), Status> {
+        let (service, _) = crate::RpcSecurityPolicy::default()
+            .parse_method_path(path)
+            .ok_or_else(|| Status::new(13, format!("Invalid RPC method path {path}")))?;
+        if self.service_name.as_deref().is_some_and(|s| s != service) {
+            return Err(Status::new(
+                13,
+                format!("Method outside the registered service: {path}"),
+            ));
+        }
         let std::collections::hash_map::Entry::Vacant(slot) = self.methods.entry(path.to_owned())
         else {
-            return Err(Status::new(6, format!("Duplicate RPC method {path}")));
+            return Err(Status::new(13, format!("Duplicate RPC method {path}")));
         };
         slot.insert(Method { kind, invoke });
         Ok(())
@@ -137,30 +157,58 @@ fn encode_stream<R: Send + 'static>(
 ) -> RpcPayload {
     RpcPayload::Stream(Box::pin(s.map(move |r| RpcValue::reply(r?, codec, direct))))
 }
+#[derive(Default)]
+struct RegisteredServices {
+    names: Vec<String>,
+    methods: HashMap<String, Method>,
+}
 /// A live registry. Replacing a service affects calls admitted after the change.
 #[derive(Clone, Default)]
-pub struct RpcServiceRegistry(Arc<RwLock<HashMap<String, Method>>>);
+pub struct RpcServiceRegistry(Arc<RwLock<RegisteredServices>>);
 impl RpcServiceRegistry {
     pub fn register(&self, contract: RpcResponderContract) -> Result<(), Status> {
-        let mut methods = self.0.write().unwrap();
-        if let Some(path) = contract.methods.keys().find(|k| methods.contains_key(*k)) {
-            return Err(Status::new(6, format!("Duplicate RPC method {path}")));
+        let names = match contract.service_name {
+            Some(name) => vec![name],
+            None => {
+                let mut names: Vec<_> = contract
+                    .methods
+                    .keys()
+                    .filter_map(|path| {
+                        path.strip_prefix('/')?
+                            .split_once('/')
+                            .map(|(name, _)| name.to_owned())
+                    })
+                    .collect();
+                names.sort();
+                names.dedup();
+                names
+            }
+        };
+        let mut registry = self.0.write().unwrap();
+        if let Some(name) = names.iter().find(|name| registry.names.contains(name)) {
+            return Err(Status::new(
+                13,
+                format!("Service {name} is already registered"),
+            ));
         }
-        methods.extend(contract.methods);
+        registry.names.extend(names);
+        registry.methods.extend(contract.methods);
         Ok(())
     }
     pub fn unregister(&self, service: &str) {
-        self.0.write().unwrap().retain(|p, _| {
+        let mut registry = self.0.write().unwrap();
+        registry.names.retain(|name| name != service);
+        registry.methods.retain(|p, _| {
             p.trim_start_matches('/')
                 .split_once('/')
                 .is_none_or(|(s, _)| s != service)
         });
     }
     fn get(&self, path: &str) -> Option<Method> {
-        self.0.read().unwrap().get(path).cloned()
+        self.0.read().unwrap().methods.get(path).cloned()
     }
     pub fn method_paths(&self) -> Vec<String> {
-        let mut paths: Vec<_> = self.0.read().unwrap().keys().cloned().collect();
+        let mut paths: Vec<_> = self.0.read().unwrap().methods.keys().cloned().collect();
         paths.sort();
         paths
     }
@@ -221,18 +269,10 @@ impl RpcResponderEndpoint {
     pub fn metrics(&self, caller: &crate::RpcCallerEndpoint) -> crate::RpcPeerEndpointMetrics {
         let mut metrics = caller.metrics();
         metrics.role = crate::RpcEndpointMetricsRole::Peer;
-        let paths = self.methods.method_paths();
-        let services: std::collections::BTreeSet<_> = paths
-            .iter()
-            .filter_map(|path| {
-                path.strip_prefix('/')?
-                    .split_once('/')
-                    .map(|(s, _)| s.to_owned())
-            })
-            .collect();
-        metrics.registered_methods = paths.len();
-        metrics.registered_contracts = services.len();
-        metrics.contract_keys = services.into_iter().collect();
+        let registry = self.methods.0.read().unwrap();
+        metrics.registered_methods = registry.methods.len();
+        metrics.registered_contracts = registry.names.len();
+        metrics.contract_keys = registry.names.clone();
         metrics.is_draining = self.drain.is_draining();
         metrics.active_responders = self.drain.active_count();
         metrics.interceptor_count += self.interceptors.len();
