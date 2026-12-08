@@ -195,6 +195,29 @@ async fn run() -> Result<(), Status> {
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("fixtures") {
+        let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+        let record: rpc_rust::LogRecord = serde_json::from_value(input["record"].clone())?;
+        let policy = rpc_rust::RpcSecurityPolicy::from_map(
+            input["policy"].as_object().ok_or("missing policy")?,
+        );
+        let timeout = input["timeout"]
+            .as_str()
+            .and_then(rpc_rust::Metadata::parse_grpc_timeout)
+            .ok_or("invalid timeout")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let metrics = runtime.block_on(async {
+            let (endpoint, _peer) = Endpoint::pair(Default::default()).await?;
+            Ok::<_, Status>(endpoint.caller().metrics())
+        })?;
+        println!(
+            "{}",
+            serde_json::json!({"record":record.to_json(),"policy":policy.to_map(),"timeout":rpc_rust::Metadata::encode_grpc_timeout(timeout),"callerMetrics":metrics})
+        );
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

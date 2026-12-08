@@ -11,11 +11,25 @@ license.workspace = true
 rpc_rust.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 tokio.workspace = true
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rpc_rust = { workspace = true, features = ["native-io"] }
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 
-[dev-dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+gloo-timers = { version = "0.3", features = ["futures"] }
+web-sys = { version = "0.3", features = ["WebSocket", "BinaryType", "CloseEvent", "MessageEvent"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 serde.workspace = true
+serde_json = "1"
 tokio = { workspace = true, features = ["io-std", "net"] }
+
+[[example]]
+name = "websocket_guest"
+crate-type = ["cdylib"]
 
 [lints]
 workspace = true

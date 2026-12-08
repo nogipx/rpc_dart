@@ -37,6 +37,56 @@ void main() {
         'rust/target/debug/examples/conformance_peer',
   ).absolute.path;
 
+  test(
+    'Dart log spans, transport policy and timeout survive a Rust round trip',
+    () async {
+      final time = DateTime.utc(2024);
+      final event = LogEvent(
+        scope: 'peer',
+        level: RpcLogLevel.warning,
+        message: 'queued',
+        error: 'busy',
+        tag: 'probe',
+        timestamp: time,
+      );
+      final span = LogSpan(
+        spanId: '0123456789abcdef',
+        scope: 'peer',
+        name: 'check',
+        startTime: time,
+        endTime: time.add(const Duration(milliseconds: 14)),
+        status: LogSpanStatus.ok,
+        events: [event],
+      );
+      const policy = RpcSecurityPolicy(
+        flowControlWindowBytes: null,
+        maxConcurrentHandlers: 3,
+      );
+      final fixture = {
+        'record': span.toJson(),
+        'policy': policy.toMap(),
+        'timeout': '1500u',
+        'callerMetrics': const RpcCallerEndpointMetrics(
+          isActive: true,
+          interceptorCount: 0,
+          transportClosed: false,
+          transportType: 'RpcChannelTransport',
+          pendingRequests: 0,
+          trackedMethods: 0,
+          activeMethodKeys: [],
+        ).toJson(),
+      };
+      final child = await Process.start(peer, ['fixtures']);
+      addTearDown(child.kill);
+      final output = child.stdout.transform(utf8.decoder).join();
+      final diagnostics = child.stderr.transform(utf8.decoder).join();
+      child.stdin.write(jsonEncode(fixture));
+      await child.stdin.close();
+      expect(await child.exitCode, 0, reason: await diagnostics);
+      expect(jsonDecode(await output), fixture);
+    },
+  );
+
   for (final protocol in ['stdio', 'tcp', 'ws']) {
     test(
       '$protocol: Dart caller and native Rust responder share a multiplexed channel',

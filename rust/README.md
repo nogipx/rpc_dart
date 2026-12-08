@@ -5,7 +5,7 @@ The Cargo workspace contains three crates. Dart and Rust implementations of a se
 | Crate | Application API |
 | --- | --- |
 | `rpc_rust` | Define typed methods with `rpc_contract!`, issue calls with `RpcCallerEndpoint`, and register implementations with `RpcResponderContract`. A peer can do both on one connection. |
-| `rpc_rust_websocket` | Open a native `ws://` or `wss://` connection with `connect`. Use `from_websocket` to attach an already upgraded socket, including connections accepted by a server with its own upgrade policy. |
+| `rpc_rust_websocket` | Open `ws://` or `wss://` with `connect` on native or WebAssembly targets. On native, bind a `RpcWebSocketServer`, supply a stream of upgraded sockets, or attach a socket with `from_websocket`. |
 | `rpc_rust_wasm` | Connect an embedded runtime through `RpcWasmTransport`. A Rust guest installs the JavaScript byte callbacks used by `rpc_dart_wasm` with `RpcWasmGuest::install`. |
 
 ## Define a contract
@@ -62,11 +62,21 @@ The example demonstrates transport and host RPC. A renderable Widlet module also
 ## Verification
 
 ```sh
-cargo test --locked --manifest-path rust/Cargo.toml --workspace --all-targets
+cargo test --locked --manifest-path rust/Cargo.toml --workspace --all-targets --all-features
 cargo test --locked --manifest-path rust/Cargo.toml --workspace --doc
-cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets --all-features -- -D warnings
 cargo build --locked --manifest-path rust/Cargo.toml -p rpc_rust_websocket --example conformance_peer
 fvm dart test rust/interop/interop_test.dart
+```
+
+The WebSocket WASM test uses Node's WebSocket API to call a Dart server. Run it from the repository root with Node 22 or later.
+
+```sh
+cargo build --locked --manifest-path rust/Cargo.toml -p rpc_rust_websocket \
+  --example websocket_guest --release --target wasm32-unknown-unknown
+wasm-bindgen rust/target/wasm32-unknown-unknown/release/examples/websocket_guest.wasm \
+  --target nodejs --out-dir rust/target/websocket-guest
+fvm dart test rust/interop/websocket_wasm_test.dart
 ```
 
 The interoperability suite uses real Dart endpoints over stdio, TCP and WebSocket. In each direction it exercises unary, client-streaming, server-streaming and bidirectional calls, endpoint ping, protobuf health checks, rich status details and compressible requests. The mobile test returns a per-run nonce and two increasing Flutter timestamps, so success requires a Rust-initiated RPC back into the host.
@@ -78,10 +88,12 @@ The reference surface is the published [Dart API inventory](../docs/api/rpc_dart
 | Area | Rust entry points | Evidence |
 | --- | --- | --- |
 | Contracts and channel transport | `rpc_contract!`, `RpcMethod::with_codecs`, `RpcPeerEndpoint`, `RpcResponderContract`, `RpcCallerEndpoint`, `RpcChannelFrame` | [Dart interoperability suite](interop/interop_test.dart) and [Rust endpoint tests](rpc_rust/tests/parity.rs) |
+| In-memory direct calls | `RpcInMemoryPeer::pair` accepts the same responder contracts. All four call shapes transfer owned objects. `call_unary_replayable` accepts a cloneable request for retry middleware. | [Object identity and connection close test](rpc_rust/tests/core_features.rs) |
+| Custom transports and service lifecycle | `Endpoint::from_frames` takes a multiplexed input stream and output sink. `RpcServiceRegistry` supports registration changes while serving. `RpcFrameMultiplexedChannel`, stream routers, stream bridges and write coalescers are available to transport authors. The optional `native-io` feature adds bounded TCP listeners and cancellable TLS connects. | [Frame transport, live registry and socket tests](rpc_rust/tests/transport_tools.rs) |
 | Encoding and status | CBOR, binary codecs, protobuf reader/writer, gzip negotiation, `Status::with_details`, `RpcGrpcCompression`, `RpcMessageParser` | Cross-language health, field violations and retry details, and [framing and gzip tests](rpc_rust/tests/core_features.rs) |
 | Context and lifecycle | `RpcContext`, typed context keys, credential forwarding rules, cancellation, deadlines, LIFO call scope, `RpcConnectionHost` and draining | Context, scope, connection replacement and release tests |
 | Middleware and resilience | `RpcInterceptors`, lifecycle observers, retries, rate limits, circuit breaker, `RpcClientConnection` with backoff, suspend/resume and heartbeat | Native tests exercise the normal endpoint, live transport replacement, factory cancellation and stable caller handles |
 | Diagnostics and limits | Endpoint ping, method/request cancellation, health checks and watches, structured logs and spans, `RpcSecurityPolicy`, stream and connection accounting | Bidirectional ping, native health watch, log redaction, policy-map and limit tests |
 | Embedded WebAssembly | `RpcWasmGuest`, `RpcWasmTransport`, Widlet bundle builder | [Mobile integration test](rpc_rust_wasm/examples/widlet_mobile_test.dart.in) |
 
-Full parity with the frozen Dart API is still open. In particular, the Dart API includes direct-object in-memory calls, embeddable stream routers and broadcast bridges, and native socket adapters. Diagnostic snapshots, logging formats, and middleware behavior also need member-by-member comparison. The table records the specific paths covered by tests. The Dart generator, framework, HTTP/2 transport and higher-level packages have their own APIs outside the core inventory.
+The [compatibility inventory](PARITY.md) maps all 167 core type declarations, five callback typedefs and ten top-level symbols. Verification is by behavior. Outstanding comparisons include flow-control stress cases, snapshot fields and native TLS options. The Dart generator, framework, HTTP/2 transport and higher-level packages have their own APIs outside the core inventory.
