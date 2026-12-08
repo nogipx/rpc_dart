@@ -44,6 +44,7 @@ final class RpcStdioChannel extends IRpcChannel {
   late final StreamSubscription<List<int>> _subscription;
   bool _closed = false;
   Future<void>? _closing;
+  Future<void> _writes = Future<void>.value();
 
   @override
   bool get isClosed => _closed;
@@ -52,10 +53,17 @@ final class RpcStdioChannel extends IRpcChannel {
   Stream<Uint8List> get incoming => _incoming.stream;
 
   @override
-  Future<void> send(Uint8List data) async {
-    if (_closed) throw StateError('RPC stdio channel is closed');
-    _output.add(data);
-    await _output.flush();
+  Future<void> send(Uint8List data) {
+    if (_closed) {
+      return Future.error(StateError('RPC stdio channel is closed'));
+    }
+    // IOSink is bound until flush completes. Concurrent streams share it.
+    final write = _writes.then((_) async {
+      _output.add(data);
+      await _output.flush();
+    });
+    _writes = write.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return write;
   }
 
   @override
@@ -65,6 +73,7 @@ final class RpcStdioChannel extends IRpcChannel {
     _closed = true;
     if (!_done.isCompleted) _done.complete();
     await _subscription.cancel();
+    await _writes;
     if (closeOutput) await _output.close();
     if (!_incoming.isClosed) await _incoming.close();
   }
