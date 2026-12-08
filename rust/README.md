@@ -1,6 +1,12 @@
 # rpc_rust
 
-The Cargo workspace contains a shared core and four companion crates. Dart and Rust implementations of a service share its wire name, call shape and request/response representation.
+Use `rpc_rust_websocket` to connect a Rust application to a Dart or Rust service over the network. A native server binds a socket with `RpcWebSocketServer::bind`. A native or browser client calls `connect(url)` and uses the returned endpoint for unary or streaming RPC. Dart and Rust share the service name, call shape and request/response representation.
+
+Run the [WebSocket echo example](rpc_rust_websocket/examples/echo.rs) from `rust/`. It starts a server on a local port, sends a typed request and prints the reply.
+
+```sh
+cargo run --locked -p rpc_rust_websocket --example echo
+```
 
 | Crate | Application API |
 | --- | --- |
