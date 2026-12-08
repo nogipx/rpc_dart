@@ -70,6 +70,22 @@ void main() {
     );
   });
 
+  _onMac('the host receives only the selected typed-array bytes', (_) async {
+    final bridge = await RpcFlutterWasmBridge.loadJs(
+      code: '''
+      const storage = Uint8Array.of(99, 1, 2, 3, 88);
+      _rpcWasmSendBytes(storage.subarray(1, 4));
+      storage.fill(0);
+    ''',
+    );
+    addTearDown(bridge.close);
+    expect(await bridge.incoming.first.timeout(const Duration(seconds: 5)), [
+      1,
+      2,
+      3,
+    ]);
+  });
+
   _onMac('a unary call round-trips through the guest', (_) async {
     final c = await _connect();
     addTearDown(() async {

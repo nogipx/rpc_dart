@@ -355,8 +355,7 @@ private final class JsRuntime: @unchecked Sendable {
         return JSValue(jsValueRef: array, in: c)
     }
 
-    /// The bytes of a `Uint8Array` the environment made whole (offset 0, its
-    /// buffer's full length).
+    /// Copies only this view into host-owned storage before leaving JavaScriptCore.
     private static func data(of value: JSValue, in c: JSContext) -> Data? {
         let ctx = c.jsGlobalContextRef
         var exception: JSValueRef?
@@ -365,8 +364,11 @@ private final class JsRuntime: @unchecked Sendable {
         else { return nil }
         let count = JSObjectGetTypedArrayByteLength(ctx, object, &exception)
         guard count > 0 else { return Data() }
-        guard let p = JSObjectGetTypedArrayBytesPtr(ctx, object, &exception) else { return nil }
-        return Data(bytes: p, count: count)
+        let offset = JSObjectGetTypedArrayByteOffset(ctx, object, &exception)
+        guard let buffer = JSObjectGetTypedArrayBuffer(ctx, object, &exception),
+              let base = JSObjectGetArrayBufferBytesPtr(ctx, buffer, &exception),
+              exception == nil else { return nil }
+        return Data(bytes: base.advanced(by: offset), count: count)
     }
 
     /// A script's name as a URL path.
@@ -423,10 +425,7 @@ private final class JsRuntime: @unchecked Sendable {
           return a;
         },
       };
-      // Whole arrays only: a view into a larger buffer is copied first.
-      g._rpcWasmSendBytes = function (b) {
-        native.send(b.byteOffset === 0 && b.byteLength === b.buffer.byteLength ? b : b.slice());
-      };
+      g._rpcWasmSendBytes = native.send;
       return function (id) {
         var t = timers[id];
         if (!t) return;

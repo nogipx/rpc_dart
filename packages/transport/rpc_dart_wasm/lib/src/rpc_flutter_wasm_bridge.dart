@@ -26,7 +26,8 @@ final class RpcWasmSupportInfo {
     required this.details,
   });
 
-  /// Whether [RpcFlutterWasmBridge.load] can succeed here.
+  /// Whether the engine has the baseline features for [RpcFlutterWasmBridge.load].
+  /// An individual bundle can require additional WebAssembly features.
   ///
   /// Includes the two sandbox features the Android plugin requires and reports
   /// in [details] -- WASM compilation and provide/consume array buffers --
@@ -193,12 +194,14 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
     });
   }
 
-  /// Checks whether this platform can run the configured WASM backend.
+  static Future<Map<Object?, Object?>?>? _supportProbe;
+
+  /// Checks native engine capabilities, sharing an in-flight probe across callers.
   static Future<RpcWasmSupportInfo> checkSupport() async {
-    final result = await _channel.invokeMethod<Map<Object?, Object?>>(
-      'checkSupport',
-    );
-    final map = (result ?? const <Object?, Object?>{}).cast<String, Object?>();
+    final result = await (_supportProbe ??= _channel
+        .invokeMethod<Map<Object?, Object?>>('checkSupport')
+        .whenComplete(() => _supportProbe = null));
+    final map = Map<String, Object?>.from(result ?? const {});
     return RpcWasmSupportInfo(
       jsEngineAvailable: map['jsEngineAvailable'] == true,
       webAssemblyAvailable: map['hasWebAssembly'] == true,

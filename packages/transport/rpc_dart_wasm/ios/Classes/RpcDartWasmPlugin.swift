@@ -9,6 +9,7 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
     private var channel: FlutterMethodChannel?
     private var messenger: FlutterBinaryMessenger?
     private var runtimes: [String: WasmRuntime] = [:]
+    private let container = RuntimeContainer()
     /// One web view per probe in flight. A single slot let concurrent probes
     /// replace and release each other's view mid-evaluation, and every one of
     /// them answered "no WebAssembly".
@@ -22,7 +23,12 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
         let instance = RpcDartWasmPlugin()
         instance.channel = channel
         instance.messenger = registrar.messenger()
+        registrar.publish(instance)
         registrar.addMethodCallDelegate(instance, channel: channel)
+    }
+
+    public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+        for id in Array(runtimes.keys) { closeRuntime(runtimeId: id) }
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -127,6 +133,7 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
             : UUID().uuidString
         let runtime = WasmRuntime(
             runtimeId: runtimeId,
+            container: container,
             messenger: messenger,
             rxChannel: runtimeRxChannel(runtimeId),
             wasmBytes: wasmBytes
@@ -238,7 +245,7 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
         function clearTimeout(id) { _nativeClearTimeout(id); }
         function clearInterval(id) { _nativeClearInterval(id); }
         function _rpcWasmSendBytes(bytes) {
-          fetch('rpc-wasm:///send', {method: 'POST', body: bytes});
+          fetch('\(runtime.byteURL)/send', {method: 'POST', body: bytes});
         }
         var _recvRunning = false;
         // Frames that arrive before the guest has installed its receiver -- it
@@ -271,7 +278,7 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
           if (_recvRunning) return;
           _recvRunning = true;
           (function poll() {
-            fetch('rpc-wasm:///recv').then(function(r) {
+            fetch('\(runtime.byteURL)/recv').then(function(r) {
               // stop() answers 499; that is the end of the loop, not a frame.
               if (!r.ok) throw new Error('recv ' + r.status);
               return r.arrayBuffer();
@@ -287,7 +294,7 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
         \(glueInline)
         (async function() {
           try {
-            var resp = await fetch('rpc-wasm:///module.wasm');
+            var resp = await fetch('\(runtime.byteURL)/module.wasm');
             var compiled;
             if (typeof compileStreaming === 'function') {
               compiled = await compileStreaming(resp);
@@ -477,9 +484,9 @@ private class SchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        let path = urlSchemeTask.request.url?.path ?? ""
+        let path = urlSchemeTask.request.url?.lastPathComponent ?? ""
 
-        if path == "/module.wasm" || path == "module.wasm" {
+        if path == "module.wasm" {
             guard let wasm = wasmBytes else {
                 urlSchemeTask.didFailWithError(NSError(domain: "rpc-wasm", code: -2))
                 return
@@ -500,7 +507,7 @@ private class SchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        if path == "/send" || path == "send" {
+        if path == "send" {
             let bodyData = readBody(from: urlSchemeTask.request)
             if !bodyData.isEmpty {
                 onSend?(bodyData)
@@ -516,7 +523,7 @@ private class SchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        if path == "/recv" || path == "recv" {
+        if path == "recv" {
             if !recvQueue.isEmpty {
                 // Everything queued, in one answer: one fetch per frame capped
                 // host-to-guest at a few hundred frames a second. The bridge is
@@ -590,14 +597,129 @@ private class SchemeHandler: NSObject, WKURLSchemeHandler {
     }
 }
 
-// MARK: - WasmRuntime (WKWebView wrapper)
+// MARK: - WebKit execution container
 
-private class WasmRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+/// One view per Flutter engine. Every module generation has a fresh origin,
+/// a one-shot document, and a private URL prefix for its binary channel.
+private final class RuntimeContainer: NSObject, WKURLSchemeHandler, WKScriptMessageHandler, WKNavigationDelegate {
+    private var guests: [String: WasmRuntime] = [:]
+    private var view: WKWebView?
+    private var ready = false
+
+    func attach(_ guest: WasmRuntime) {
+        guests[guest.origin] = guest
+        if view == nil {
+            let config = WKWebViewConfiguration()
+            config.setURLSchemeHandler(self, forURLScheme: "rpc-wasm")
+            for name in ["rpcBoot", "rpcConsole"] {
+                config.userContentController.add(self, name: name)
+            }
+            let webView = WKWebView(frame: .zero, configuration: config)
+            view = webView
+            webView.navigationDelegate = self
+            webView.loadHTMLString("<html><body></body></html>", baseURL: URL(string: "rpc-wasm://container/"))
+        } else if ready {
+            insert(guest)
+        }
+    }
+
+    private func insert(_ guest: WasmRuntime) {
+        view?.callAsyncJavaScript("""
+            const f = document.createElement('iframe');
+            f.id = origin;
+            f.sandbox = 'allow-scripts allow-same-origin';
+            f.src = 'rpc-wasm://' + origin + '/boot';
+            document.body.appendChild(f);
+            return true;
+            """, arguments: ["origin": guest.origin], in: nil, in: .defaultClient) { [weak guest] result in
+            if case .failure(let error) = result { guest?.lost(error.localizedDescription) }
+        }
+    }
+
+    func detach(_ guest: WasmRuntime) {
+        guard guests.removeValue(forKey: guest.origin) != nil else { return }
+        if guests.isEmpty {
+            releaseView()
+        } else if ready {
+            view?.callAsyncJavaScript("document.getElementById(origin)?.remove()",
+                arguments: ["origin": guest.origin], in: nil, in: .defaultClient, completionHandler: nil)
+        }
+    }
+
+    private func releaseView() {
+        ready = false
+        view?.navigationDelegate = nil
+        view?.configuration.userContentController.removeAllScriptMessageHandlers()
+        view?.stopLoading()
+        view = nil
+    }
+
+    private func lost(_ webView: WKWebView, _ reason: String) {
+        guard webView === view else { return }
+        let affected = Array(guests.values)
+        guests.removeAll()
+        releaseView()
+        for guest in affected { guest.lost(reason) }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === view, !ready else { return }
+        ready = true
+        for guest in guests.values { insert(guest) }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        lost(webView, "navigation_failed: \(error.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        lost(webView, "navigation_failed: \(error.localizedDescription)")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        lost(webView, "content_process_terminated")
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard !message.frameInfo.isMainFrame, origin.protocol == "rpc-wasm",
+              let guest = guests[origin.host] else { return }
+        guest.receive(message)
+    }
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url, let host = url.host, let guest = guests[host] else {
+            task.didFailWithError(URLError(.resourceUnavailable))
+            return
+        }
+        if url.path == "/boot", let html = guest.takeDocument() {
+            let data = Data(html.utf8)
+            task.didReceive(URLResponse(url: url, mimeType: "text/html", expectedContentLength: data.count, textEncodingName: "utf-8"))
+            task.didReceive(data)
+            task.didFinish()
+        } else if url.deletingLastPathComponent().path == "/" + guest.channelKey {
+            guest.schemeHandler.webView(webView, start: task)
+        } else {
+            task.didFailWithError(URLError(.resourceUnavailable))
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+        guard let host = task.request.url?.host else { return }
+        guests[host]?.schemeHandler.webView(webView, stop: task)
+    }
+}
+
+private final class WasmRuntime {
     let runtimeId: String
-    let webView: WKWebView
+    let origin = UUID().uuidString.lowercased()
+    let channelKey = UUID().uuidString.lowercased()
+    var byteURL: String { "rpc-wasm://\(origin)/\(channelKey)" }
+    private weak var container: RuntimeContainer?
     private let messenger: FlutterBinaryMessenger
     private let rxChannel: String
-    private let schemeHandler: SchemeHandler
+    let schemeHandler: SchemeHandler
+    private var document: String?
     private var bootCompletion: ((String?) -> Void)?
     private var bootTimeoutTimer: Timer?
     private var booted = false
@@ -605,33 +727,29 @@ private class WasmRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegat
 
     private static let bootTimeoutSeconds: TimeInterval = 30
 
-    init(runtimeId: String, messenger: FlutterBinaryMessenger, rxChannel: String, wasmBytes: Data) {
+    init(runtimeId: String, container: RuntimeContainer, messenger: FlutterBinaryMessenger, rxChannel: String, wasmBytes: Data) {
         self.runtimeId = runtimeId
+        self.container = container
         self.messenger = messenger
         self.rxChannel = rxChannel
         self.schemeHandler = SchemeHandler(wasmBytes: wasmBytes)
-
-        let config = WKWebViewConfiguration()
-        config.setURLSchemeHandler(schemeHandler, forURLScheme: "rpc-wasm")
-        self.webView = WKWebView(frame: .zero, configuration: config)
-        super.init()
 
         schemeHandler.onSend = { [weak self] data in
             guard let self = self else { return }
             self.messenger.send(onChannel: self.rxChannel, message: data)
         }
 
-        webView.navigationDelegate = self
-        webView.configuration.userContentController.add(self, name: "rpcBoot")
-        webView.configuration.userContentController.add(self, name: "rpcConsole")
+    }
+
+    func takeDocument() -> String? {
+        defer { document = nil }
+        return document
     }
 
     func boot(html: String, completion: @escaping (String?) -> Void) {
         bootCompletion = completion
-        // baseURL is the page's ORIGIN, and every byte path here is a fetch of
-        // rpc-wasm:///. With nil the page is about:blank -- an opaque origin --
-        // so those fetches are cross-origin and WebKit blocks them outright.
-        webView.loadHTMLString(html, baseURL: URL(string: "rpc-wasm:///"))
+        document = html
+        container?.attach(self)
 
         bootTimeoutTimer = Timer.scheduledTimer(withTimeInterval: Self.bootTimeoutSeconds, repeats: false) { [weak self] _ in
             guard let self = self, let cb = self.bootCompletion else { return }
@@ -653,10 +771,9 @@ private class WasmRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         bootTimeoutTimer?.invalidate()
         bootTimeoutTimer = nil
         schemeHandler.stop()
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "rpcBoot")
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "rpcConsole")
-        webView.stopLoading()
-        webView.loadHTMLString("", baseURL: nil)
+        document = nil
+        container?.detach(self)
+        finishBoot("runtime_closed")
     }
 
     private func finishBoot(_ error: String?) {
@@ -664,7 +781,7 @@ private class WasmRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         bootTimeoutTimer = nil
         let cb = bootCompletion
         bootCompletion = nil
-        booted = true
+        if cb != nil { booted = error == nil }
         cb?(error)
     }
 
@@ -683,26 +800,14 @@ private class WasmRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegat
         messenger.send(onChannel: channel, message: data)
     }
 
-    // MARK: - WKNavigationDelegate
-
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        let reason = "navigation_failed: \(error.localizedDescription)"
+    func lost(_ reason: String) {
+        schemeHandler.stop()
         if booted { reportDeath(reason) } else { finishBoot(reason) }
-    }
-
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        let reason = "navigation_failed: \(error.localizedDescription)"
-        if booted { reportDeath(reason) } else { finishBoot(reason) }
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if booted { reportDeath("content_process_terminated") }
-        else { finishBoot("content_process_terminated") }
     }
 
     // MARK: - WKScriptMessageHandler
 
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    func receive(_ message: WKScriptMessage) {
         if message.name == "rpcBoot" {
             let body = message.body as? String ?? ""
             if body == "ok" {

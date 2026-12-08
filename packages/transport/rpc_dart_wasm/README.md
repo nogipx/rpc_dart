@@ -78,9 +78,12 @@ Native backends:
   Each isolate starts with 128 KiB and refills between guest turns once
   64 KiB remains. Calls over 64 KiB raise `QuotaExceededError`. A guest
   that exhausts the reserve in one synchronous turn receives `OperationError`.
-- iOS: an offscreen `WKWebView` with a custom `rpc-wasm:` scheme handler. Bytes
-  cross as `fetch` calls the handler answers — guest-to-host is a POST, and
-  host-to-guest is a long-polled GET.
+- iOS shares one offscreen `WKWebView` among active guests of a Flutter engine.
+  Each guest runs in a sandboxed frame with its own origin and binary channel.
+  Guest-to-host data travels by POST and host-to-guest data by long-polled GET.
+  Closing a guest removes its frame. Closing the last guest releases the view.
+  If WebKit terminates the content process, all guests in that view receive
+  the termination.
 
 **iOS is WKWebView, not JavaScriptCore.** JSC has no WebAssembly, so it cannot
 run a dart2wasm guest at all.

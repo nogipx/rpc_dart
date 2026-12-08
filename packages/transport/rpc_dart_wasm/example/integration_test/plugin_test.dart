@@ -83,6 +83,41 @@ void main() {
     await bridge.close();
   });
 
+  testWidgets(
+    'parallel guests keep separate channels and close independently',
+    (_) async {
+      Future<RpcFlutterWasmBridge> counter(int step) => _boot(
+        invokeMainBody:
+            '''
+      let n = 0;
+      globalThis.rpcWasmReceiveBytes = () => {
+        n += $step;
+        _rpcWasmSendBytes(new Uint8Array([n]));
+      };
+    ''',
+      );
+      final [first, second] = await Future.wait([counter(1), counter(10)]);
+      addTearDown(first.close);
+      addTearDown(second.close);
+      final a = _Inbox(first.incoming);
+      final b = _Inbox(second.incoming);
+      addTearDown(a.cancel);
+      addTearDown(b.cancel);
+      Future<int> tick(RpcFlutterWasmBridge guest, _Inbox inbox) async {
+        await guest.send(Uint8List(1));
+        return (await inbox.take(1).timeout(const Duration(seconds: 5))).single;
+      }
+
+      expect(await Future.wait([tick(first, a), tick(second, b)]), [1, 10]);
+      await second.close();
+      final replacement = await counter(3);
+      addTearDown(replacement.close);
+      final c = _Inbox(replacement.incoming);
+      addTearDown(c.cancel);
+      expect(await Future.wait([tick(first, a), tick(replacement, c)]), [2, 3]);
+    },
+  );
+
   testWidgets('a guest timer fires', (_) async {
     // WITNESS. `var _nativeSetTimeout = setTimeout;` sat in the same script as
     // `function setTimeout(...)`, and function declarations hoist -- so it
