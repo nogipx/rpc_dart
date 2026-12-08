@@ -335,6 +335,33 @@ async fn client_frame_reader_skips_oversize_data_and_reads_the_next_boundary() {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[tokio::test]
+async fn cancelling_a_pending_tls_handshake_releases_the_connection() {
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = RpcCancellationToken::new();
+    let task = tokio::spawn(io::RpcSecureSocket::start_connect(
+        address,
+        "localhost",
+        None,
+        token.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut first = [0; 1];
+        socket.read_exact(&mut first).await.unwrap();
+        token.cancel("Cancelled during handshake");
+        assert_eq!(task.await.unwrap().unwrap_err().code, 1);
+        tokio::io::copy(&mut socket, &mut tokio::io::sink())
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test]
 async fn bounded_native_listener_counts_headers_separately_from_body_and_closes() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},

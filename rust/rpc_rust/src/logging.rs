@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
 use crate::RpcInstant;
+use futures_util::{FutureExt, future::BoxFuture};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -28,7 +29,9 @@ pub enum RpcLogLevel {
 #[serde(default, rename_all = "camelCase")]
 pub struct LogConfig {
     pub min_level: RpcLogLevel,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub scope_levels: BTreeMap<String, RpcLogLevel>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tag_levels: BTreeMap<String, RpcLogLevel>,
 }
 impl LogConfig {
@@ -224,17 +227,26 @@ impl TryFrom<Value> for LogRecord {
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LogFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_level: Option<RpcLogLevel>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub scopes: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 }
 impl LogFilter {
     pub fn matches(&self, r: &LogRecord) -> bool {
-        self.min_level.is_none_or(|v| r.level >= v)
+        let (level, tag, request_id) = match r.kind {
+            LogRecordKind::Event => (r.level, r.tag.as_ref(), r.request_id.as_ref()),
+            _ => (RpcLogLevel::Info, None, None),
+        };
+        self.min_level.is_none_or(|v| level >= v)
             && (self.scopes.is_empty() || self.scopes.iter().any(|s| r.scope.starts_with(s)))
-            && (self.tags.is_empty() || r.tag.as_ref().is_some_and(|t| self.tags.contains(t)))
+            && (self.tags.is_empty() || tag.is_some_and(|t| self.tags.contains(t)))
             && self
                 .trace_id
                 .as_ref()
@@ -242,11 +254,16 @@ impl LogFilter {
             && self
                 .request_id
                 .as_ref()
-                .is_none_or(|s| Some(s) == r.request_id.as_ref())
+                .is_none_or(|s| Some(s) == request_id)
     }
 }
 pub trait LogOutput: Send + Sync {
     fn write(&self, record: &LogRecord);
+    /// Return owned asynchronous work for an output driven by the runtime.
+    fn write_async(&self, _: &LogRecord) -> Option<BoxFuture<'static, ()>> {
+        None
+    }
+    fn dispose(&self) {}
     fn scope_filter(&self) -> Option<&str> {
         None
     }
@@ -255,18 +272,26 @@ pub trait LogEnricher: Send + Sync {
     fn enrich(&self, record: &LogRecord) -> LogData;
 }
 pub struct RingBufferOutput {
-    max_entries: usize,
+    pub max_entries: usize,
+    pub scope_filter: Option<String>,
     records: Mutex<VecDeque<LogRecord>>,
 }
 impl RingBufferOutput {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries,
+            scope_filter: None,
             records: Mutex::new(VecDeque::new()),
         }
     }
     pub fn entries(&self) -> Vec<LogRecord> {
         self.records.lock().unwrap().iter().cloned().collect()
+    }
+    pub fn len(&self) -> usize {
+        self.records.lock().unwrap().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     pub fn clear(&self) {
         self.records.lock().unwrap().clear();
@@ -276,14 +301,21 @@ impl RingBufferOutput {
             .lock()
             .unwrap()
             .iter()
-            .rev()
-            .filter(|r| filter.matches(r))
+            .filter(|r| !matches!(r.kind, LogRecordKind::SpanStart) && filter.matches(r))
             .take(limit)
             .cloned()
             .collect()
     }
 }
+impl Default for RingBufferOutput {
+    fn default() -> Self {
+        Self::new(1000)
+    }
+}
 impl LogOutput for RingBufferOutput {
+    fn scope_filter(&self) -> Option<&str> {
+        self.scope_filter.as_deref()
+    }
     fn write(&self, r: &LogRecord) {
         if self.max_entries == 0 {
             return;
@@ -302,29 +334,173 @@ pub enum ConsoleFormat {
     Json,
 }
 pub struct ConsoleOutput(pub ConsoleFormat);
-impl LogOutput for ConsoleOutput {
-    fn write(&self, r: &LogRecord) {
-        match self.0 {
-            ConsoleFormat::Json => {
-                if let Ok(line) = serde_json::to_string(r) {
-                    eprintln!("{line}");
+impl ConsoleOutput {
+    pub fn escape_line(text: &str) -> String {
+        crate::rpc_peer_text(text, false, None)
+    }
+
+    pub fn with_options(self, colored: bool, scope_filter: Option<String>) -> impl LogOutput {
+        ScopedConsole {
+            output: self,
+            colored,
+            scope_filter,
+        }
+    }
+
+    /// Render a console record with UTC timestamps. Span starts are only printed in pretty mode.
+    pub fn format_record(&self, r: &LogRecord, colored: bool) -> Option<String> {
+        use std::fmt::Write;
+        if matches!(self.0, ConsoleFormat::Json) {
+            return (!matches!(r.kind, LogRecordKind::SpanStart)).then(|| r.to_json().to_string());
+        }
+        let ms = r.timestamp_micros / 1000;
+        let time = format!(
+            "{:02}:{:02}:{:02}.{:03}",
+            ms / 3600000 % 24,
+            ms / 60000 % 60,
+            ms / 1000 % 60,
+            ms % 1000
+        );
+        let scope = Self::escape_line(&r.scope);
+        let message = Self::escape_line(&r.message);
+        let (compact, tag, color) = match r.level {
+            RpcLogLevel::Internal => ("INT", "INTR", 90),
+            RpcLogLevel::Trace => ("TRA", "TRCE", 37),
+            RpcLogLevel::Debug => ("DEB", "DEBG", 36),
+            RpcLogLevel::Info => ("INF", "INFO", 32),
+            RpcLogLevel::Warning => ("WAR", "WARN", 33),
+            RpcLogLevel::Error => ("ERR", "ERRO", 31),
+            RpcLogLevel::Fatal => ("FAT", "FATL", 35),
+        };
+        if matches!(self.0, ConsoleFormat::Compact) {
+            return match r.kind {
+                LogRecordKind::Event => Some(format!("{time} {compact} {scope}: {message}")),
+                LogRecordKind::SpanStart => None,
+                LogRecordKind::Span {
+                    status,
+                    duration_micros,
+                } => {
+                    let status = if status == LogSpanStatus::Ok {
+                        "OK"
+                    } else {
+                        "ERR"
+                    };
+                    Some(format!(
+                        "{time} SPN {scope}.{message} {}ms {status}",
+                        duration_micros / 1000
+                    ))
+                }
+            };
+        }
+        let id = r
+            .span_id
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .take(6)
+            .collect::<String>();
+        let (mut line, color) = match r.kind {
+            LogRecordKind::Event => {
+                let mut line = format!("[{time}] {tag}");
+                if !id.is_empty() {
+                    let _ = write!(line, " {}", Self::escape_line(&id));
+                }
+                if !scope.is_empty() {
+                    let _ = write!(line, " {scope}");
+                }
+                if let Some(tag) = &r.tag {
+                    let _ = write!(line, " [{}]", Self::escape_line(tag));
+                }
+                let _ = write!(line, "  {message}");
+                (line, color)
+            }
+            LogRecordKind::SpanStart => (
+                format!(
+                    "[{time}] SPAN {} >> {scope}.{message}",
+                    Self::escape_line(&id)
+                ),
+                36,
+            ),
+            LogRecordKind::Span {
+                status,
+                duration_micros,
+            } => {
+                let (status, color) = if status == LogSpanStatus::Ok {
+                    ("ok", 36)
+                } else {
+                    ("ERROR", 31)
+                };
+                (
+                    format!(
+                        "[{time}] SPAN {} {scope}.{message} {}ms [{status}]",
+                        Self::escape_line(&id),
+                        duration_micros / 1000
+                    ),
+                    color,
+                )
+            }
+        };
+        if !matches!(r.kind, LogRecordKind::SpanStart) {
+            if let Some(trace) = &r.trace_id {
+                let _ = write!(line, "  trace={}", Self::escape_line(trace));
+            }
+            for (key, value) in &r.data {
+                let key = Self::escape_line(key);
+                let text = if let Some(s) = value.as_str() {
+                    Self::escape_line(s)
+                } else {
+                    Self::escape_line(&value.to_string())
+                };
+                if value.is_string() && text.contains(' ') {
+                    let _ = write!(line, " {key}=\"{text}\"");
+                } else {
+                    let _ = write!(line, " {key}={text}");
                 }
             }
-            ConsoleFormat::Compact => eprintln!(
-                "[{:?}] {} {}",
-                r.level,
-                r.scope.escape_debug(),
-                r.message.escape_debug()
-            ),
-            ConsoleFormat::Pretty => eprintln!(
-                "{} [{:?}] {} {} {:?}",
-                r.timestamp_micros,
-                r.level,
-                r.scope.escape_debug(),
-                r.message.escape_debug(),
-                r.data
-            ),
+            if let Some(error) = &r.error {
+                let _ = write!(line, "  err={}", Self::escape_line(error));
+            }
         }
+        if colored {
+            line = format!("\x1b[{color}m{line}\x1b[0m");
+        }
+        if matches!(r.kind, LogRecordKind::Event)
+            && let Some(stack) = &r.stack_trace
+        {
+            let _ = write!(line, "\n  {}", Self::escape_line(stack));
+        }
+        Some(line)
+    }
+    fn write_record(&self, record: &LogRecord, colored: bool) {
+        if let Some(line) = self.format_record(record, colored) {
+            #[cfg(not(target_arch = "wasm32"))]
+            eprintln!("{line}");
+            #[cfg(target_arch = "wasm32")]
+            web_sys::console::log_1(&line.into());
+        }
+    }
+}
+impl Default for ConsoleOutput {
+    fn default() -> Self {
+        Self(ConsoleFormat::Pretty)
+    }
+}
+struct ScopedConsole {
+    output: ConsoleOutput,
+    colored: bool,
+    scope_filter: Option<String>,
+}
+impl LogOutput for ScopedConsole {
+    fn scope_filter(&self) -> Option<&str> {
+        self.scope_filter.as_deref()
+    }
+    fn write(&self, record: &LogRecord) {
+        self.output.write_record(record, self.colored);
+    }
+}
+impl LogOutput for ConsoleOutput {
+    fn write(&self, r: &LogRecord) {
+        self.write_record(r, true);
     }
 }
 pub struct LogRedactor {
@@ -433,6 +609,7 @@ struct Pipeline {
 struct Logger {
     pipeline: RwLock<Pipeline>,
     records: Mutex<Option<broadcast::Sender<LogRecord>>>,
+    clock: Arc<dyn Fn() -> web_time::SystemTime + Send + Sync>,
 }
 #[derive(Clone)]
 pub struct LogController(Arc<Logger>);
@@ -443,7 +620,14 @@ impl Default for LogController {
 }
 impl LogController {
     pub fn new(config: LogConfig) -> Self {
+        Self::with_clock(config, web_time::SystemTime::now)
+    }
+    pub fn with_clock(
+        config: LogConfig,
+        clock: impl Fn() -> web_time::SystemTime + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(Logger {
+            clock: Arc::new(clock),
             pipeline: RwLock::new(Pipeline {
                 config,
                 spans: true,
@@ -542,7 +726,16 @@ impl LogController {
             .as_ref()
             .map(|s| s.subscribe())
     }
-    fn has_sinks(&self, p: &Pipeline) -> bool {
+    pub fn has_sinks(&self) -> bool {
+        self.sinks_present(&self.0.pipeline.read().unwrap())
+    }
+    pub fn spans_enabled(&self) -> bool {
+        self.0.pipeline.read().unwrap().spans
+    }
+    pub fn set_min_level(&self, level: RpcLogLevel) {
+        self.0.pipeline.write().unwrap().config.min_level = level;
+    }
+    fn sinks_present(&self, p: &Pipeline) -> bool {
         self.0
             .records
             .lock()
@@ -552,7 +745,7 @@ impl LogController {
     }
     pub fn accepts(&self, level: RpcLogLevel, scope: &str, tag: Option<&str>) -> bool {
         let p = self.0.pipeline.read().unwrap();
-        self.has_sinks(&p) && level >= p.config.threshold(scope, tag)
+        self.sinks_present(&p) && level >= p.config.threshold(scope, tag)
     }
     pub fn scope(&self, name: impl Into<String>) -> LogScope {
         LogScope {
@@ -562,15 +755,22 @@ impl LogController {
         }
     }
     pub fn dispose(&self) {
-        self.0.records.lock().unwrap().take();
-        let mut p = self.0.pipeline.write().unwrap();
-        p.outputs.clear();
-        p.enrichers.clear();
+        let outputs = {
+            let mut p = self.0.pipeline.write().unwrap();
+            if self.0.records.lock().unwrap().take().is_none() {
+                return;
+            }
+            p.enrichers.clear();
+            std::mem::take(&mut p.outputs)
+        };
+        for output in outputs {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| output.dispose()));
+        }
     }
     pub fn add(&self, mut r: LogRecord) {
-        let (outputs, enrichers, redactor) = {
+        let (enrichers, redactor) = {
             let mut p = self.0.pipeline.write().unwrap();
-            if !self.has_sinks(&p) {
+            if !self.sinks_present(&p) {
                 return;
             }
             if matches!(r.kind, LogRecordKind::Event) {
@@ -595,21 +795,29 @@ impl LogController {
             } else if !p.spans {
                 return;
             }
-            (p.outputs.clone(), p.enrichers.clone(), p.redactor.clone())
+            (p.enrichers.clone(), p.redactor.clone())
         };
+        let mut extra = LogData::new();
         for e in enrichers {
-            let extra = e.enrich(&r);
-            for (k, v) in extra {
-                r.data.entry(k).or_insert(v);
-            }
+            extra.extend(e.enrich(&r));
+        }
+        if !matches!(r.kind, LogRecordKind::SpanStart) {
+            r.data.extend(extra);
         }
         if let Some(redactor) = redactor {
             redactor.redact_record(&mut r);
         }
+        let outputs = self.0.pipeline.read().unwrap().outputs.clone();
         for o in outputs {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if o.scope_filter().is_none_or(|s| r.scope.starts_with(s)) {
-                    o.write(&r);
+                    if let Some(task) = o.write_async(&r) {
+                        crate::runtime::spawn(async move {
+                            let _ = std::panic::AssertUnwindSafe(task).catch_unwind().await;
+                        });
+                    } else {
+                        o.write(&r);
+                    }
                 }
             }));
         }
@@ -663,6 +871,36 @@ impl LogScope {
             .as_ref()
             .is_some_and(|c| c.accepts(level, &self.name, self.tag.as_deref()))
     }
+    pub fn is_internal(&self) -> bool {
+        self.is_enabled(RpcLogLevel::Internal)
+    }
+    pub fn is_trace(&self) -> bool {
+        self.is_enabled(RpcLogLevel::Trace)
+    }
+    pub fn is_debug(&self) -> bool {
+        self.is_enabled(RpcLogLevel::Debug)
+    }
+    pub fn internal(&self, message: impl Into<String>) {
+        self.log(RpcLogLevel::Internal, || message.into());
+    }
+    pub fn trace(&self, message: impl Into<String>) {
+        self.log(RpcLogLevel::Trace, || message.into());
+    }
+    pub fn debug(&self, message: impl Into<String>) {
+        self.log(RpcLogLevel::Debug, || message.into());
+    }
+    pub fn info(&self, message: impl Into<String>) {
+        self.log(RpcLogLevel::Info, || message.into());
+    }
+    pub fn warning(&self, message: impl Into<String>) {
+        self.log(RpcLogLevel::Warning, || message.into());
+    }
+    pub fn error(&self, message: impl Into<String>) {
+        self.log(RpcLogLevel::Error, || message.into());
+    }
+    pub fn fatal(&self, message: impl Into<String>) {
+        self.log(RpcLogLevel::Fatal, || message.into());
+    }
     pub fn log(&self, level: RpcLogLevel, message: impl FnOnce() -> String) {
         if self.is_enabled(level) {
             self.emit(
@@ -699,23 +937,36 @@ impl LogScope {
         span_id: Option<String>,
         parent: Option<String>,
     ) -> LogRecord {
+        let is_event = matches!(kind, LogRecordKind::Event);
+        let is_start = matches!(kind, LogRecordKind::SpanStart);
         LogRecord {
             kind,
             scope: self.name.clone(),
             message,
             level,
-            tag: self.tag.clone(),
-            request_id: self.request.clone(),
+            tag: if is_event { self.tag.clone() } else { None },
+            request_id: if is_event { self.request.clone() } else { None },
             trace_id: self.trace.clone(),
             span_id,
             parent_span_id: parent,
-            timestamp_micros: web_time::SystemTime::now()
+            timestamp_micros: self
+                .controller
+                .as_ref()
+                .map_or_else(web_time::SystemTime::now, |c| (c.0.clock)())
                 .duration_since(web_time::SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_micros() as u64,
-            data: self.data.clone(),
-            error: self.error.clone(),
-            stack_trace: self.stack_trace.clone(),
+            data: if is_start {
+                LogData::new()
+            } else {
+                self.data.clone()
+            },
+            error: if is_start { None } else { self.error.clone() },
+            stack_trace: if is_start {
+                None
+            } else {
+                self.stack_trace.clone()
+            },
             links: self.links.clone(),
             events: Vec::new(),
         }
@@ -731,7 +982,8 @@ impl LogScope {
     ) -> LogSpanHandle {
         let state = self.controller.as_ref().and_then(|c| {
             let p = c.0.pipeline.read().unwrap();
-            c.has_sinks(&p).then(|| (p.spans, p.ambient_parent.clone()))
+            c.sinks_present(&p)
+                .then(|| (p.spans, p.ambient_parent.clone()))
         });
         let mut handle = LogSpanHandle::default();
         if let Some((spans, ambient)) = state {
@@ -759,14 +1011,18 @@ impl LogScope {
                 .collect();
             let name = name.into();
             let id = format!("{:016x}", fastrand::u64(1..));
-            scope.emit(
+            let record = scope.record(
                 RpcLogLevel::Info,
                 name.clone(),
                 LogRecordKind::SpanStart,
                 Some(id.clone()),
                 scope.parent.clone(),
             );
-            handle.inner = Some((scope, name, id, RpcInstant::now()));
+            let started = record.timestamp_micros;
+            if let Some(c) = &scope.controller {
+                c.add(record);
+            }
+            handle.inner = Some((scope, name, id, started));
         }
         handle
     }
@@ -817,7 +1073,7 @@ fn parse_traceparent(value: &str) -> Option<(&str, &str)> {
 }
 #[derive(Default)]
 pub struct LogSpanHandle {
-    inner: Option<(LogScope, String, String, RpcInstant)>,
+    inner: Option<(LogScope, String, String, u64)>,
     detached: Option<LogScope>,
     events: Vec<LogRecord>,
 }
@@ -869,11 +1125,15 @@ impl LogSpanHandle {
                 name,
                 LogRecordKind::Span {
                     status,
-                    duration_micros: start.elapsed().as_micros() as u64,
+                    duration_micros: 0,
                 },
                 Some(id),
                 scope.parent.clone(),
             );
+            record.kind = LogRecordKind::Span {
+                status,
+                duration_micros: record.timestamp_micros.saturating_sub(start),
+            };
             record.events = std::mem::take(&mut self.events);
             if let Some(c) = scope.controller {
                 c.add(record);
@@ -905,6 +1165,13 @@ impl LogSpanHandle {
             None,
         );
         record.data = data;
+        record.tag = None;
+        record.request_id = None;
+        record.error = None;
+        record.stack_trace = None;
+        if self.detached.is_some() {
+            record.trace_id = None;
+        }
         if self.inner.is_some() {
             self.events.push(record.clone());
         }

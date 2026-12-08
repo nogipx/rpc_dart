@@ -87,6 +87,64 @@ async fn deadlines_cancel_a_half_closed_request_without_ending_its_connection() 
 }
 
 #[tokio::test]
+async fn a_full_stream_window_preserves_sibling_calls_and_resumes_after_a_read() {
+    let policy = rpc_rust::RpcSecurityPolicy {
+        flow_control_window_bytes: Some(8),
+        flow_control_connection_window_bytes: Some(512),
+        initial_send_window_bytes: Some(8),
+        ..Default::default()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (endpoint, mut peer) = Endpoint::pair(policy).await.unwrap();
+        let client = endpoint.client();
+        let mut slow = client
+            .open("/Flow/Slow", Metadata::default())
+            .await
+            .unwrap();
+        let mut remote = peer.accept().await.unwrap();
+        let message = b"larger than the stream grant";
+        slow.sender.send(message).await.unwrap();
+        {
+            let blocked = slow.sender.send(message);
+            tokio::pin!(blocked);
+            let sibling = async {
+                let serve = async {
+                    let mut echo = peer.accept().await.unwrap();
+                    let request = echo.receiver.unary().await.unwrap();
+                    echo.sender.send(&request).await.unwrap();
+                    echo.sender.finish(Status::ok()).await.unwrap();
+                };
+                let (response, ()) = tokio::join!(
+                    client.unary("/Flow/Echo", b"ok", Metadata::default()),
+                    serve
+                );
+                assert_eq!(response.unwrap().as_ref(), b"ok");
+            };
+            tokio::select! {
+                biased;
+                _ = &mut blocked => panic!("sent a second message while the stream had no credit"),
+                () = sibling => {}
+            }
+            assert_eq!(
+                remote.receiver.recv().await.unwrap().unwrap().as_ref(),
+                message
+            );
+            blocked.await.unwrap();
+        }
+        let waiting = slow.sender.send(message);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert_eq!(
+            endpoint.caller().cancel_method("Flow", "Slow", "finished"),
+            1
+        );
+        assert_eq!(waiting.await.unwrap_err().code, 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn wrong_preface_version_is_failed_precondition() {
     let (io, mut peer) = duplex(128);
     let (r, w) = split(io);

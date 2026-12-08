@@ -154,6 +154,48 @@ async fn check_dart(client: RpcCallerEndpoint) -> Result<(), Status> {
 }
 async fn run() -> Result<(), Status> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, port, cert] = args.as_slice()
+        && mode == "tls"
+    {
+        use rpc_rust::io::{RpcSecureSocket, native_tls};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let address = ("127.0.0.1", port.parse::<u16>().unwrap());
+        let tls_error = |e: native_tls::Error| Status::new(14, e.to_string());
+        let root = native_tls::Certificate::from_pem(&std::fs::read(cert)?).map_err(tls_error)?;
+        let connector = native_tls::TlsConnector::builder()
+            .disable_built_in_roots(true)
+            .add_root_certificate(root)
+            .request_alpns(&["rpc-test"])
+            .build()
+            .map_err(tls_error)?;
+        for (host, trust) in [
+            ("localhost", None),
+            ("wrong.invalid", Some(connector.clone())),
+        ] {
+            let result =
+                RpcSecureSocket::start_connect(address, host, trust, Default::default()).await;
+            assert_eq!(result.unwrap_err().code, 14);
+        }
+        let mut tls = RpcSecureSocket::start_connect(
+            address,
+            "localhost",
+            Some(connector),
+            Default::default(),
+        )
+        .await?;
+        assert_eq!(
+            tls.get_ref()
+                .negotiated_alpn()
+                .map_err(tls_error)?
+                .as_deref(),
+            Some(&b"rpc-test"[..])
+        );
+        tls.write_all(b"ping").await?;
+        let mut reply = [0; 4];
+        tls.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"pong");
+        return Ok(());
+    }
     let client = args.first().map(String::as_str) == Some("client");
     let role = if client { Role::Client } else { Role::Server };
     let mut endpoint = if client && args.get(1).map(String::as_str) == Some("ws") {
@@ -203,6 +245,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|bytes| rpc_rust::cbor::encode_value(&rpc_rust::cbor::decode_value(bytes, None)?))
             .collect::<Result<Vec<_>, Status>>()?;
         let record: rpc_rust::LogRecord = serde_json::from_value(input["record"].clone())?;
+        let event = record.events.first().ok_or("missing nested event")?;
+        let console = [
+            ("compact", rpc_rust::ConsoleFormat::Compact),
+            ("pretty", rpc_rust::ConsoleFormat::Pretty),
+            ("json", rpc_rust::ConsoleFormat::Json),
+        ]
+        .map(|(name, format)| {
+            let output = rpc_rust::ConsoleOutput(format);
+            let lines = [event, &record].map(|r| {
+                let line = output
+                    .format_record(r, false)
+                    .expect("event and finished span are printable");
+                if matches!(format, rpc_rust::ConsoleFormat::Json) {
+                    serde_json::from_str(&line).expect("console JSON")
+                } else {
+                    serde_json::Value::String(line)
+                }
+            });
+            (name, lines)
+        })
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
         let policy = rpc_rust::RpcSecurityPolicy::from_map(
             input["policy"].as_object().ok_or("missing policy")?,
         );
@@ -214,12 +278,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .enable_all()
             .build()?;
         let metrics = runtime.block_on(async {
-            let (endpoint, _peer) = Endpoint::pair(Default::default()).await?;
-            Ok::<_, Status>(endpoint.caller().metrics())
+            let (endpoint, mut peer) = Endpoint::pair(Default::default()).await?;
+            let caller = endpoint.caller();
+            let idle = caller.metrics();
+            let mut requests = Vec::new();
+            for value in 0..3 {
+                let caller = caller.clone();
+                requests.push(tokio::spawn(async move {
+                    let method = rpc_rust::RpcMethod::<
+                        rpc_rust::RpcInt,
+                        rpc_rust::RpcInt,
+                        rpc_rust::Unary,
+                    >::new("/Metrics/Wait");
+                    caller
+                        .call_unary(method, &value.into(), Default::default())
+                        .await
+                }));
+            }
+            let mut accepted = Vec::new();
+            for _ in 0..3 {
+                accepted.push(peer.accept().await?);
+            }
+            let active = caller.metrics();
+            assert_eq!(caller.cancel_all("Fixture complete"), 3);
+            for request in requests {
+                assert_eq!(request.await.unwrap().unwrap_err().code, 1);
+            }
+            Ok::<_, Status>([idle, active, caller.metrics()])
         })?;
         println!(
             "{}",
-            serde_json::json!({"record":record.to_json(),"policy":policy.to_map(),"timeout":rpc_rust::Metadata::encode_grpc_timeout(timeout),"callerMetrics":metrics,"cbor":canonical})
+            serde_json::json!({"record":record.to_json(),"policy":policy.to_map(),"timeout":rpc_rust::Metadata::encode_grpc_timeout(timeout),"callerMetrics":metrics,"cbor":canonical,"console":console})
         );
         return Ok(());
     }

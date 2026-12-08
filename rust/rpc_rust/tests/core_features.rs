@@ -39,6 +39,101 @@ fn log_scopes_filter_enrich_and_redact_before_delivery() {
     assert_eq!(records[0].trace_id.as_deref(), Some("trace"));
 }
 #[tokio::test]
+async fn log_outputs_observe_clock_enrichment_history_and_disposal() {
+    struct Enricher;
+    impl LogEnricher for Enricher {
+        fn enrich(&self, _: &LogRecord) -> LogData {
+            [("source".into(), "controller".into())]
+                .into_iter()
+                .collect()
+        }
+    }
+    struct AsyncOutput {
+        tx: tokio::sync::mpsc::UnboundedSender<String>,
+        disposals: AtomicUsize,
+    }
+    impl LogOutput for AsyncOutput {
+        fn write(&self, _: &LogRecord) {
+            unreachable!()
+        }
+        fn write_async(
+            &self,
+            record: &LogRecord,
+        ) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+            let tx = self.tx.clone();
+            let message = record.message.clone();
+            Some(Box::pin(async move {
+                tx.send(message).unwrap();
+            }))
+        }
+        fn dispose(&self) {
+            self.disposals.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let tick = AtomicUsize::new(0);
+    let controller = LogController::with_clock(Default::default(), move || {
+        web_time::SystemTime::UNIX_EPOCH
+            + Duration::from_millis(tick.fetch_add(1, Ordering::SeqCst) as u64)
+    });
+    assert!(!controller.has_sinks());
+    let mut buffer = RingBufferOutput::new(4);
+    buffer.scope_filter = Some("peer".into());
+    let buffer = Arc::new(buffer);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let output = Arc::new(AsyncOutput {
+        tx,
+        disposals: AtomicUsize::new(0),
+    });
+    controller.add_output(buffer.clone());
+    controller.add_output(output.clone());
+    controller.add_enricher(Arc::new(Enricher));
+    let scope = controller
+        .scope("peer")
+        .with_tag("rpc")
+        .with_data([("source".into(), "scope".into())].into_iter().collect());
+    scope.info("first");
+    let span = scope.start_span("call");
+    scope.info("second");
+    drop(span);
+    controller.scope("other").info("elsewhere");
+    let records = buffer.entries();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[0].data["source"], "controller");
+    assert!(records[1].data.is_empty());
+    assert_eq!(records[3].to_json()["durationMs"], 2);
+    let messages = |filter| {
+        buffer
+            .query(&filter, 5)
+            .into_iter()
+            .map(|r| r.message)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(messages(LogFilter::default()), ["first", "second", "call"]);
+    assert_eq!(
+        messages(LogFilter {
+            tags: ["rpc".into()].into(),
+            ..Default::default()
+        }),
+        ["first", "second"]
+    );
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        seen.push(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    seen.sort();
+    assert_eq!(seen, ["call", "call", "elsewhere", "first", "second"]);
+    controller.dispose();
+    controller.dispose();
+    assert!(!controller.has_sinks());
+    assert_eq!(output.disposals.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn call_scope_disposes_once_in_reverse_registration_order() {
     let scope = RpcCallScope::new(Duration::from_secs(1), LogScope::noop());
     let finished = Arc::new(std::sync::Mutex::new(vec![]));

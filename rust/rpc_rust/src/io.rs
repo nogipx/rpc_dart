@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Native socket adapters for applications that implement a transport.
 use crate::{RpcCancellationToken, RpcSecurityPolicy, Status};
+pub use native_tls;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -14,7 +15,7 @@ use tokio::{
     sync::watch,
     time::Instant,
 };
-use tokio_native_tls::{TlsConnector, TlsStream, native_tls};
+use tokio_native_tls::{TlsConnector, TlsStream};
 
 pub struct RpcSecureSocket;
 impl RpcSecureSocket {
@@ -25,8 +26,7 @@ impl RpcSecureSocket {
         connector: Option<native_tls::TlsConnector>,
         cancellation: RpcCancellationToken,
     ) -> Result<TlsStream<TcpStream>, Status> {
-        let open = async {
-            let socket = TcpStream::connect(address).await?;
+        Self::start_connect_with(address, cancellation, |socket| async move {
             let tls = match connector {
                 Some(c) => c,
                 None => {
@@ -37,7 +37,18 @@ impl RpcSecureSocket {
                 .connect(host, socket)
                 .await
                 .map_err(|e| Status::new(14, e.to_string()))
-        };
+        })
+        .await
+    }
+
+    /// Apply a caller-supplied TLS handshake, including its certificate and key-log
+    /// configuration, with cancellation covering both TCP connect and negotiation.
+    pub async fn start_connect_with<T, F: std::future::Future<Output = Result<T, Status>>>(
+        address: impl ToSocketAddrs,
+        cancellation: RpcCancellationToken,
+        handshake: impl FnOnce(TcpStream) -> F,
+    ) -> Result<T, Status> {
+        let open = async { handshake(TcpStream::connect(address).await?).await };
         tokio::select! {biased; e=cancellation.cancelled()=>Err(e), result=open=>result}
     }
 }

@@ -8,7 +8,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-native-io = ["dep:tokio-native-tls", "tokio/net"]
+native-io = ["dep:native-tls", "dep:tokio-native-tls", "tokio/net"]
 
 [dependencies]
 base64 = "0.22"
@@ -25,9 +25,11 @@ serde.workspace = true
 tokio.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+native-tls = { version = "0.2", features = ["alpn"], optional = true }
 tokio-native-tls = { version = "0.3", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["console"] }
 wasm-bindgen-futures.workspace = true
 gloo-timers = { version = "0.3", features = ["futures"] }
 

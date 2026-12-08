@@ -3,7 +3,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:rpc_dart/rpc_dart.dart';
 import 'package:rpc_dart_stdio/rpc_dart_stdio.dart';
@@ -99,20 +98,61 @@ void main() {
         Uint8List.fromList([0xf9, 0x3c, 0x00]),
         Uint8List.fromList([0xc1, 0xf7]),
       ];
+      final (client, remote) = RpcChannelTransport.pair();
+      final caller = RpcCallerEndpoint(transport: client);
+      addTearDown(remote.close);
+      addTearDown(caller.close);
+      final idle = caller.collectEndpointMetrics().toJson();
+      final requestsSeen = remote.incomingMessages
+          .where((message) => message.payload != null)
+          .take(3)
+          .drain<void>();
+      final calls = [
+        for (var i = 0; i < 3; i++)
+          expectLater(
+            caller.unary(
+              serviceName: 'Metrics',
+              methodName: 'Wait',
+              request: RpcInt(i),
+              requestCodec: RpcInt.codec,
+              responseCodec: RpcInt.codec,
+            ),
+            throwsA(isA<RpcCancelledException>()),
+          ),
+      ];
+      await requestsSeen.timeout(const Duration(seconds: 3));
+      final active = caller.collectEndpointMetrics().toJson();
+      expect(active['pendingRequests'], 3);
+      expect(caller.cancelAll(), 3);
+      await Future.wait(calls);
+      final console = <String, List<Object?>>{};
+      for (final format in ConsoleFormat.values) {
+        final lines = <String>[];
+        final output = ConsoleOutput(format: format, colored: false);
+        runZoned(
+          () {
+            output.write(event);
+            output.write(span);
+          },
+          zoneSpecification: ZoneSpecification(
+            print: (_, _, _, line) => lines.add(line),
+          ),
+        );
+        console[format.name] = format == ConsoleFormat.json
+            ? lines.map(jsonDecode).toList()
+            : lines;
+      }
       final fixture = {
         'cbor': corpus,
         'record': span.toJson(),
+        'console': console,
         'policy': policy.toMap(),
         'timeout': '1500u',
-        'callerMetrics': const RpcCallerEndpointMetrics(
-          isActive: true,
-          interceptorCount: 0,
-          transportClosed: false,
-          transportType: 'RpcChannelTransport',
-          pendingRequests: 0,
-          trackedMethods: 0,
-          activeMethodKeys: [],
-        ).toJson(),
+        'callerMetrics': [
+          idle,
+          active,
+          caller.collectEndpointMetrics().toJson(),
+        ],
       };
       final child = await Process.start(peer, ['fixtures']);
       addTearDown(child.kill);
@@ -130,6 +170,73 @@ void main() {
       });
     },
   );
+
+  test('Rust TLS verifies the Dart peer identity and negotiates ALPN', () async {
+    final directory = await Directory.systemTemp.createTemp('rpc_rust_tls');
+    addTearDown(() => directory.delete(recursive: true));
+    final key = '${directory.path}/key.pem';
+    final cert = '${directory.path}/cert.pem';
+    final generate = await Process.run('openssl', [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      key,
+      '-out',
+      cert,
+      '-days',
+      '1',
+      '-subj',
+      '/CN=localhost',
+      '-addext',
+      'subjectAltName=DNS:localhost',
+      '-addext',
+      'extendedKeyUsage=serverAuth',
+    ]);
+    expect(generate.exitCode, 0, reason: '${generate.stderr}');
+    final context = SecurityContext()
+      ..useCertificateChain(cert)
+      ..usePrivateKey(key)
+      ..setAlpnProtocols(['rpc-test'], true);
+    final server = await SecureServerSocket.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+      context,
+    );
+    addTearDown(server.close);
+    final received = Completer<String>();
+    server.listen(
+      (socket) {
+        expect(socket.selectedProtocol, 'rpc-test');
+        socket.add(utf8.encode('pong'));
+        socket
+            .fold<BytesBuilder>(
+              BytesBuilder(),
+              (bytes, chunk) => bytes..add(chunk),
+            )
+            .then(
+              (bytes) => received.complete(utf8.decode(bytes.takeBytes())),
+              onError: received.completeError,
+            )
+            .whenComplete(socket.destroy);
+      },
+      onError: (Object error) {
+        // The untrusted root and the mismatched hostname both abort the handshake.
+        if (error is! HandshakeException) received.completeError(error);
+      },
+    );
+    final child = await Process.start(peer, ['tls', '${server.port}', cert]);
+    addTearDown(child.kill);
+    final diagnostics = child.stderr.transform(utf8.decoder).join();
+    expect(
+      await child.exitCode.timeout(const Duration(seconds: 15)),
+      0,
+      reason: await diagnostics,
+    );
+    expect(await received.future.timeout(const Duration(seconds: 3)), 'ping');
+  });
 
   for (final protocol in ['stdio', 'tcp', 'ws']) {
     test(

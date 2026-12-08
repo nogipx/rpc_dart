@@ -20,7 +20,7 @@ Define static typed methods with `rpc_contract!` or construct them at runtime wi
 
 `IRpcCodec`, `IRpcSerializable`, `RpcBinaryCodec`, `RpcCodec`, `RpcCborCodec`, `RpcPrimitiveMessage`, `RpcBool`, `RpcBoolX`, `RpcDouble`, `RpcDoubleX`, `RpcInt`, `RpcIntX`, `RpcNull`, `RpcNullX`, `RpcNum`, `RpcNumX`, `RpcString`, `RpcStringX`, `RpcList`.
 
-`RpcCodec::new`, `RpcCodec::cbor`, `serde`, `cbor::{encode,decode,encode_value,decode_value}`, the primitive wrappers, `From<T>` and `RpcList<T>`. Cross-language fixtures exercise maps, raw bytes and typed values.
+`RpcCodec::new`, `RpcCodec::cbor`, `serde`, `cbor::{encode,decode,encode_value,decode_value}`, the primitive wrappers, `From<T>` and `RpcList<T>`. Cross-language fixtures compare encoded bytes for integer boundaries, floating-point edge cases, UTF-8 map keys, byte strings and nested values. They also compare both codecs' normalization of indefinite arrays, tags and half-precision floats.
 
 ## Call context and cleanup
 
@@ -80,25 +80,25 @@ Attach a byte reader/writer with `Endpoint::connect` or an established frame sou
 
 `RpcStreamIdManager`, `RpcRecentIds`, `RpcBufferAdmission`, `RpcBufferBudget`, `RpcStreamBufferLedger`, `RpcStreamRouter`, `RpcBufferedBroadcastController`, `RpcWriteBacklog`, `RpcWriteCoalescer`, `BoundedStreamBridge`, `StreamBridge`, `StreamBridgeStats`, `StreamBufferLimits`, `StreamSource`.
 
-Rust exposes stream-ID and buffer accounting, a router with independently subscribed IDs, bounded broadcasts, write coalescing and lazy stream bridging. `transport_tools.rs` covers retained-prefix overflow, drop and reuse, paused input and delivery order.
+Rust exposes stream-ID and buffer accounting, a router with independently subscribed IDs, bounded broadcasts, write coalescing and lazy stream bridging. `transport_tools.rs` covers retained-prefix overflow, drop and reuse, paused input and delivery order. The wire tests fill a stream's send window, complete a sibling call on the same connection, resume the blocked sender by reading, and cancel a subsequent blocked write.
 
 ## Endpoint diagnostics
 
 `RpcSecurityPolicy`, `RpcContentTypeValidation`, `RpcEndpointHealth`, `RpcHealthLevel`, `RpcHealthLevelSeverity`, `RpcHealthStatus`, `RpcEndpointMetrics`, `RpcCallerEndpointMetrics`, `RpcResponderEndpointMetrics`, `RpcPeerEndpointMetrics`, `RpcEndpointPingExchange`, `RpcEndpointPingProtocol`, `RpcEndpointPingResult`.
 
-`RpcSecurityPolicy` validates and exports the Dart policy representation. Health, metrics and ping use `diagnostics` and the real control RPC. The integration suite compares a policy map and an idle caller's metrics against Dart and runs the ping exchange across languages. Snapshot counts under load still need differential tests.
+`RpcSecurityPolicy` validates and exports the Dart policy representation. Health, metrics and ping use `diagnostics` and the real control RPC. The integration suite compares a policy map and live caller snapshots before, during and after three concurrent unary calls cancelled together. It also runs the ping exchange across languages. Responder queue counters under load still need differential tests.
 
 ## Structured logging
 
 `ConsoleFormat`, `ConsoleOutput`, `LogConfig`, `LogController`, `LogEnricher`, `LogEvent`, `LogFilter`, `LogOutput`, `LogRecord`, `LogRedactor`, `LogScope`, `LogSpan`, `LogSpanHandle`, `LogSpanStart`, `LogSpanStatus`, `RingBufferOutput`, `RpcLogLevel`, `SamplingConfig`.
 
-A `LogRecordKind` distinguishes events, span starts and finished spans. The controller supports scope and tag levels, sampling, enrichers, redaction, outputs and a broadcast stream. Interop compares a Dart span containing a nested event. Native tests cover filtering, detached spans, error completion and redaction.
+A `LogRecordKind` distinguishes events, span starts and finished spans. The controller supports scope and tag levels, sampling, enrichers, redaction, synchronous and asynchronous outputs, an injectable clock and a broadcast stream. Interop compares a Dart span containing a nested event and its compact, pretty and JSON console output. Native tests cover filtering, detached spans, error completion, redaction, chronological ring-buffer queries and disposal. Rust console timestamps use UTC. Native console records go to stderr so a stdio transport can own stdout.
 
 ## Native TCP and TLS
 
 `RpcHeaderBoundedServerSocket`, `RpcSecureSocket`.
 
-Enable `native-io` for a cancellable TLS connector or a TCP listener with bounded HTTP headers. The loopback test covers header/body accounting, resetting the header budget, peer closure and shutdown. A TLS trust and ALPN matrix is still outstanding.
+Enable `native-io` for a cancellable TLS connector or a TCP listener with bounded HTTP headers. The loopback tests cover header/body accounting, resetting the header budget, peer closure, shutdown and cancellation during a TLS handshake. The Rust client negotiates ALPN with a Dart TLS server, exchanges bytes using a test trust anchor, and rejects an untrusted certificate and a mismatched hostname. Configure certificates and protocols through `rpc_rust::io::native_tls::TlsConnector::builder()`. For a backend with per-certificate decisions or key logging, pass its handshake to `RpcSecureSocket::start_connect_with`. Those callbacks depend on the chosen TLS backend.
 
 ## Callbacks and free functions
 
