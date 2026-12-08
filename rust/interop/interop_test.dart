@@ -3,6 +3,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:rpc_dart/rpc_dart.dart';
 import 'package:rpc_dart_stdio/rpc_dart_stdio.dart';
@@ -38,7 +39,7 @@ void main() {
   ).absolute.path;
 
   test(
-    'Dart log spans, transport policy and timeout survive a Rust round trip',
+    'Rust matches Dart CBOR bytes, span JSON, policy, timeout and metrics',
     () async {
       final time = DateTime.utc(2024);
       final event = LogEvent(
@@ -62,7 +63,44 @@ void main() {
         flowControlWindowBytes: null,
         maxConcurrentHandlers: 3,
       );
+      final corpus = <Uint8List>[
+        for (final value in <Object?>[
+          null,
+          true,
+          false,
+          0,
+          23,
+          24,
+          255,
+          256,
+          65535,
+          65536,
+          4294967296,
+          -24,
+          -25,
+          -257,
+          -4294967297,
+          -9007199254740991,
+          9007199254740991,
+          -0.0,
+          1.0e-300,
+          1.0e300,
+          double.infinity,
+          double.negativeInfinity,
+          double.nan,
+          '',
+          'Привет',
+          Uint8List.fromList([0, 128, 255]),
+          [null, 1, 'a', 1.25],
+          {'z': 1, 'ä': 2, 'a': 3, '\uE000': [], '\u{10000}': {}},
+        ])
+          RpcCborCodec.encodeUnsafe(value),
+        Uint8List.fromList([0x9f, 0x01, 0x02, 0xff]),
+        Uint8List.fromList([0xf9, 0x3c, 0x00]),
+        Uint8List.fromList([0xc1, 0xf7]),
+      ];
       final fixture = {
+        'cbor': corpus,
         'record': span.toJson(),
         'policy': policy.toMap(),
         'timeout': '1500u',
@@ -83,7 +121,13 @@ void main() {
       child.stdin.write(jsonEncode(fixture));
       await child.stdin.close();
       expect(await child.exitCode, 0, reason: await diagnostics);
-      expect(jsonDecode(await output), fixture);
+      expect(jsonDecode(await output), {
+        ...fixture,
+        'cbor': [
+          for (final bytes in corpus)
+            RpcCborCodec.encodeUnsafe(RpcCborCodec.decodeUnsafe(bytes)),
+        ],
+      });
     },
   );
 

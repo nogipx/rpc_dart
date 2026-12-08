@@ -197,6 +197,11 @@ async fn run() -> Result<(), Status> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("fixtures") {
         let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+        let corpus: Vec<Vec<u8>> = serde_json::from_value(input["cbor"].clone())?;
+        let canonical = corpus
+            .iter()
+            .map(|bytes| rpc_rust::cbor::encode_value(&rpc_rust::cbor::decode_value(bytes, None)?))
+            .collect::<Result<Vec<_>, Status>>()?;
         let record: rpc_rust::LogRecord = serde_json::from_value(input["record"].clone())?;
         let policy = rpc_rust::RpcSecurityPolicy::from_map(
             input["policy"].as_object().ok_or("missing policy")?,
@@ -214,7 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
         println!(
             "{}",
-            serde_json::json!({"record":record.to_json(),"policy":policy.to_map(),"timeout":rpc_rust::Metadata::encode_grpc_timeout(timeout),"callerMetrics":metrics})
+            serde_json::json!({"record":record.to_json(),"policy":policy.to_map(),"timeout":rpc_rust::Metadata::encode_grpc_timeout(timeout),"callerMetrics":metrics,"cbor":canonical})
         );
         return Ok(());
     }
