@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "log-redaction")]
 #[test]
 fn log_scopes_filter_enrich_and_redact_before_delivery() {
     let c = LogController::default();
@@ -37,6 +38,11 @@ fn log_scopes_filter_enrich_and_redact_before_delivery() {
     assert_eq!(records[0].data["nested"]["token"], "[secret]");
     assert_eq!(records[0].message, "token=[secret]");
     assert_eq!(records[0].trace_id.as_deref(), Some("trace"));
+    let redactor = LogRedactor::new(["clé".into()], "[secret]").unwrap();
+    assert_eq!(
+        redactor.redact_string("CLÉ\u{2003}=value"),
+        "CLÉ\u{2003}=[secret]"
+    );
 }
 #[tokio::test]
 async fn log_outputs_observe_clock_enrichment_history_and_disposal() {
@@ -72,8 +78,11 @@ async fn log_outputs_observe_clock_enrichment_history_and_disposal() {
     }
     let tick = AtomicUsize::new(0);
     let controller = LogController::with_clock(Default::default(), move || {
-        web_time::SystemTime::UNIX_EPOCH
-            + Duration::from_millis(tick.fetch_add(1, Ordering::SeqCst) as u64)
+        #[cfg(not(target_arch = "wasm32"))]
+        use std::time::SystemTime;
+        #[cfg(target_arch = "wasm32")]
+        use web_time::SystemTime;
+        SystemTime::UNIX_EPOCH + Duration::from_millis(tick.fetch_add(1, Ordering::SeqCst) as u64)
     });
     assert!(!controller.has_sinks());
     let mut buffer = RingBufferOutput::new(4);
@@ -503,24 +512,23 @@ fn policy_map_distinguishes_disabled_windows_from_missing_configuration() {
     );
 }
 #[test]
-fn gzip_is_per_message_and_bounds_the_expanded_payload() {
-    let large = vec![42; 12000];
-    let payload = RpcGrpcCompression::compress_if_smaller(&large, Some("GZip")).unwrap();
-    assert!(payload.len() < large.len() / 2);
+fn identity_is_negotiated_without_a_builtin_compressor() {
+    assert_eq!(RpcGrpcCompression::accept_encoding_header(), "identity");
+    assert_eq!(RpcGrpcCompression::request_encoding(), None);
     assert_eq!(
-        RpcGrpcCompression::decompress(&payload, "gzip", large.len()).unwrap(),
-        large
-    );
-    assert_eq!(
-        RpcGrpcCompression::decompress(&payload, "gzip", large.len() - 1)
-            .unwrap_err()
-            .code,
-        8
+        RpcGrpcCompression::select_response_encoding(Some("gzip")),
+        None
     );
     assert!(matches!(
-        RpcGrpcCompression::compress_if_smaller(b"small", Some("gzip")).unwrap(),
+        RpcGrpcCompression::compress_if_smaller(b"payload", None).unwrap(),
         std::borrow::Cow::Borrowed(_)
     ));
+    assert_eq!(
+        RpcGrpcCompression::decompress(b"payload", "gzip", 7)
+            .unwrap_err()
+            .code,
+        12
+    );
 }
 #[tokio::test]
 async fn context_propagates_deadlines_tokens_and_local_values_without_leaking_credentials() {

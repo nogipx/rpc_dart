@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
+# SPDX-License-Identifier: MIT
+name: Rust
+
+on:
+  push:
+    branches: [main]
+    paths: ["rust/**", ".github/workflows/rpc_rust.yml"]
+  pull_request:
+    paths: ["rust/**", ".github/workflows/rpc_rust.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint native crates, examples and tests
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Lint WebAssembly libraries and guests
+        run: >-
+          cargo clippy --locked --workspace --target wasm32-unknown-unknown
+          --lib --example widlet_guest --example websocket_guest -- -D warnings
+      - name: Test native crates and examples
+        run: cargo test --locked --workspace --all-targets --all-features
+      - name: Check core dependency boundary
+        run: |
+          cargo tree --locked -p rpc_rust --all-features --target all --edges normal --prefix none --format '{p}' > "$RUNNER_TEMP/rpc_rust.tree"
+          if grep -E '^(rpc_rust_(socket|wasm|websocket|compression)|flate2|native-tls|tokio-native-tls|tokio-tungstenite) ' "$RUNNER_TEMP/rpc_rust.tree"; then
+            exit 1
+          fi
+      - name: Test crates with default features disabled
+        run: cargo test --locked --workspace --no-default-features --all-targets
+      - name: Check minimal WebAssembly guests
+        run: >-
+          cargo clippy --locked --workspace --target wasm32-unknown-unknown --no-default-features
+          --lib --example widlet_guest --example websocket_guest -- -D warnings
+      - name: Test documentation examples
+        run: cargo test --locked --workspace --doc --all-features

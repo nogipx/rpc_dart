@@ -7,22 +7,32 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["log-redaction", "native-tls"]
+log-redaction = ["rpc_rust/log-redaction"]
+native-tls = ["tokio-tungstenite/native-tls", "rpc_rust_socket/tls"]
+
 [dependencies]
 rpc_rust.workspace = true
-futures-util = { workspace = true, features = ["sink"] }
 tokio.workspace = true
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rpc_rust = { workspace = true, features = ["native-io"] }
-tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
+rpc_rust_socket.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+tokio-tungstenite = "0.28"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys.workspace = true
 wasm-bindgen.workspace = true
-wasm-bindgen-futures.workspace = true
 gloo-timers = { version = "0.3", features = ["futures"] }
 web-sys = { version = "0.3", features = ["WebSocket", "BinaryType", "CloseEvent", "MessageEvent"] }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# The async wasm-bindgen export in websocket_guest uses this macro support crate.
+wasm-bindgen-futures = "0.4"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rpc_rust_compression.workspace = true
 serde.workspace = true
 serde_json = "1"
 tokio = { workspace = true, features = ["io-std", "net"] }

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 # SPDX-License-Identifier: MIT
 [workspace]
-members = ["rpc_rust", "rpc_rust_websocket", "rpc_rust_wasm"]
+members = ["rpc_rust", "rpc_rust_compression", "rpc_rust_socket", "rpc_rust_websocket", "rpc_rust_wasm"]
 resolver = "3"
 
 [workspace.package]
@@ -10,15 +10,22 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-rpc_rust = { path = "rpc_rust", version = "0.1.0" }
+rpc_rust = { path = "rpc_rust", version = "0.1.0", default-features = false }
+rpc_rust_compression = { path = "rpc_rust_compression", version = "0.1.0" }
+rpc_rust_socket = { path = "rpc_rust_socket", version = "0.1.0", default-features = false }
 bytes = "1"
 ciborium = "0.2"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "sync", "rt", "time", "macros"] }
+tokio = { version = "1", features = ["io-util", "sync", "rt", "macros"] }
 wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-js-sys = "0.3"
+js-sys = "0.3.107"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"

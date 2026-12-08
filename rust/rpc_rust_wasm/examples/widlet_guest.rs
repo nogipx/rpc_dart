@@ -37,7 +37,7 @@ rpc_contract! { Guest("example.RustGuest"){ PROBE:Unary("Probe",Probe)->Observat
 pub fn start_rpc() -> Result<(), JsValue> {
     let (guest, transport) =
         RpcWasmGuest::install().map_err(|e| JsValue::from_str(&e.to_string()))?;
-    wasm_bindgen_futures::spawn_local(async move {
+    js_sys::futures::spawn_local(async move {
         let _guest = guest;
         if let Err(e) = serve(transport).await
             && e.code != 14

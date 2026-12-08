@@ -591,19 +591,34 @@ dependencies = [
  "bytes",
  "ciborium",
  "fastrand",
- "flate2",
  "futures-util",
  "gloo-timers",
- "native-tls",
+ "js-sys",
  "prost",
  "regex",
  "serde",
  "serde_json",
  "tokio",
- "tokio-native-tls",
- "wasm-bindgen-futures",
- "web-sys",
+ "wasm-bindgen",
  "web-time",
+]
+
+[[package]]
+name = "rpc_rust_compression"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rpc_rust",
+]
+
+[[package]]
+name = "rpc_rust_socket"
+version = "0.1.0"
+dependencies = [
+ "native-tls",
+ "rpc_rust",
+ "tokio",
+ "tokio-native-tls",
 ]
 
 [[package]]
@@ -616,7 +631,6 @@ dependencies = [
  "serde",
  "tokio",
  "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -627,6 +641,8 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "rpc_rust",
+ "rpc_rust_compression",
+ "rpc_rust_socket",
  "serde",
  "serde_json",
  "tokio",

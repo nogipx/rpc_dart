@@ -98,7 +98,7 @@ A `LogRecordKind` distinguishes events, span starts and finished spans. The cont
 
 `RpcHeaderBoundedServerSocket`, `RpcSecureSocket`.
 
-Enable `native-io` for a cancellable TLS connector or a TCP listener with bounded HTTP headers. The loopback tests cover header/body accounting, resetting the header budget, peer closure, shutdown and cancellation during a TLS handshake. The Rust client negotiates ALPN with a Dart TLS server, exchanges bytes using a test trust anchor, and rejects an untrusted certificate and a mismatched hostname. Configure certificates and protocols through `rpc_rust::io::native_tls::TlsConnector::builder()`. For a backend with per-certificate decisions or key logging, pass its handshake to `RpcSecureSocket::start_connect_with`. Those callbacks depend on the chosen TLS backend.
+Use `rpc_rust_socket` for a TCP listener with bounded HTTP headers. Its default `tls` feature enables the platform TLS connector. The loopback tests cover header/body accounting, resetting the header budget, peer closure, shutdown and cancellation during a TLS handshake. The Rust client negotiates ALPN with a Dart TLS server, exchanges bytes using a test trust anchor, and rejects an untrusted certificate and a mismatched hostname. Configure certificates and protocols through `rpc_rust_socket::native_tls::TlsConnector::builder()`. For a backend with per-certificate decisions or key logging, pass its handshake to `RpcSecureSocket::start_connect_with`. Those callbacks depend on the chosen TLS backend.
 
 ## Callbacks and free functions
 

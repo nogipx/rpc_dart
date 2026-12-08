@@ -93,14 +93,19 @@ where
                 tokio::select! {
                     n = output.read(&mut chunk) => {
                         let n = n?;
-                        if n == 0 {return Ok(());}
+                        if n == 0 {
+                            return Ok(());
+                        }
                         sink.send(Message::binary(chunk[..n].to_vec())).await.map_err(ws_error)?;
                     }
                     Some(()) = flush_due.recv() => sink.flush().await.map_err(ws_error)?,
                 }
             }
         };
-        let result: Result<(), Status> = tokio::select! {r=read=>r,r=write=>r};
+        let result: Result<(), Status> = tokio::select! {
+            result = read => result,
+            result = write => result,
+        };
         if let Err(status) = result {
             let _ = failed.send(status.clone());
             if let Ok(handle) = (&mut client).await {

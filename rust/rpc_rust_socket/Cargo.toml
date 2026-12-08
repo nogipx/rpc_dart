@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
+# SPDX-License-Identifier: MIT
+[package]
+name = "rpc_rust_socket"
+description = "Native TCP and TLS socket adapters for rpc_rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["tls"]
+tls = ["dep:native-tls", "dep:tokio-native-tls"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rpc_rust.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+native-tls = { version = "0.2", features = ["alpn"], optional = true }
+tokio-native-tls = { version = "0.3", optional = true }
+
+[lints]
+workspace = true

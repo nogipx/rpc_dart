@@ -32,6 +32,9 @@ Transport-agnostic RPC framework for Dart. This is a **monorepo** managed with
 - `packages/test/rpc_dart_conformance` — the transport conformance matrix
   (test-only, unpublished; see "Publishing").
 - Root `pubspec.yaml` declares the pub `workspace:` and the `melos:` config.
+- `rust/` is the Cargo workspace for the compatible Rust core and its
+  WebSocket, WASM, socket and compression crates. Run `cargo fmt --all` there. The native and WASM Clippy
+  commands and test commands are in [the Rust guide](rust/README.md#verification).
 
 ## Toolchain — ALWAYS use fvm
 

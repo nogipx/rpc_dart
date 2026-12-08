@@ -154,10 +154,11 @@ async fn check_dart(client: RpcCallerEndpoint) -> Result<(), Status> {
 }
 async fn run() -> Result<(), Status> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "native-tls")]
     if let [mode, port, cert] = args.as_slice()
         && mode == "tls"
     {
-        use rpc_rust::io::{RpcSecureSocket, native_tls};
+        use rpc_rust_socket::{RpcSecureSocket, native_tls};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let address = ("127.0.0.1", port.parse::<u16>().unwrap());
         let tls_error = |e: native_tls::Error| Status::new(14, e.to_string());
@@ -237,6 +238,7 @@ async fn run() -> Result<(), Status> {
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    rpc_rust_compression::RpcGzipCodec::register();
     if std::env::args().nth(1).as_deref() == Some("fixtures") {
         let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
         let corpus: Vec<Vec<u8>> = serde_json::from_value(input["cbor"].clone())?;

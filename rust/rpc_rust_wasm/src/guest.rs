@@ -54,7 +54,7 @@ impl RpcWasmGuest {
         if !Reflect::set(&global, &key, callback.as_ref()).map_err(|_| failure())? {
             return Err(failure());
         }
-        wasm_bindgen_futures::spawn_local(async move {
+        js_sys::futures::spawn_local(async move {
             let mut input = bridge.incoming;
             let mut output = bridge.outgoing;
             let read = async {
@@ -72,7 +72,12 @@ impl RpcWasmGuest {
                     }
                 }
             };
-            tokio::select! {_=read=>{},_=write=>{},_=&mut stopped=>{},_=&mut failed=>{}}
+            tokio::select! {
+                _ = read => {}
+                _ = write => {}
+                _ = &mut stopped => {}
+                _ = &mut failed => {}
+            }
         });
         Ok((
             Self {

@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 use crate::{from_websocket_with_policy, websocket_config};
 use futures_util::{Stream, StreamExt, stream::FuturesUnordered};
-use rpc_rust::io::RpcHeaderBoundedServerSocket;
 use rpc_rust::{
     LogScope, Role, RpcCallerEndpoint, RpcCancellationToken, RpcConnectionHost, RpcLogLevel,
     RpcSecurityPolicy, RpcServerMode, Status,
 };
+use rpc_rust_socket::RpcHeaderBoundedServerSocket;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -115,17 +115,23 @@ impl RpcWebSocketServer {
                     biased;
                     _ = stop.cancelled() => break,
                     Some(result) = opening.next(), if !opening.is_empty() => {
-                        let result: Result<rpc_rust::Endpoint,Status> = result;
-                        if let Err(e) = result.and_then(|endpoint| serving.serve(endpoint,None,None)) {
-                            options.log.log(RpcLogLevel::Warning, || format!("WebSocket connection failed: {e}"));
+                        let result: Result<rpc_rust::Endpoint, Status> = result;
+                        if let Err(error) = result.and_then(|endpoint| serving.serve(endpoint, None, None)) {
+                            options.log.log(RpcLogLevel::Warning, || {
+                                format!("WebSocket connection failed: {error}")
+                            });
                         }
                     }
                     next = connections.next(), if !done => match next {
                         None => done = true,
-                        Some(Err(e)) => options.log.log(RpcLogLevel::Warning, || format!("WebSocket accept failed: {e}")),
+                        Some(Err(error)) => options.log.log(RpcLogLevel::Warning, || {
+                            format!("WebSocket accept failed: {error}")
+                        }),
                         Some(Ok(upgrade)) if serving.admit(opening.len()) => {
                             let policy = options.policy.clone();
-                            opening.push(async move { from_websocket_with_policy(upgrade.await?,Role::Server,policy).await });
+                            opening.push(async move {
+                                from_websocket_with_policy(upgrade.await?, Role::Server, policy).await
+                            });
                         },
                         Some(Ok(_)) => {}
                     }

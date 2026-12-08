@@ -82,14 +82,18 @@ pub async fn connect_with_policy(url: &str, policy: RpcSecurityPolicy) -> Result
     };
     tokio::select! {
         result = ready => result.map_err(|_| crate::close_status(None))?,
-        result = status.wait_for(Option::is_some) => return Err(result.ok().and_then(|s|s.clone()).unwrap_or_else(||crate::close_status(None))),
-        _ = gloo_timers::future::TimeoutFuture::new(10_000) => return Err(Status::new(14,"WebSocket open timed out"))
+        result = status.wait_for(Option::is_some) => {
+            return Err(result.ok().and_then(|s| s.clone()).unwrap_or_else(|| crate::close_status(None)));
+        }
+        _ = gloo_timers::future::TimeoutFuture::new(10_000) => {
+            return Err(Status::new(14, "WebSocket open timed out"));
+        }
     }
     let (rpc, bridge) = tokio::io::duplex(64 * 1024);
     let (mut output, mut input) = tokio::io::split(bridge);
     let (attach, client) = oneshot::channel::<Client>();
     let (failed, failure) = oneshot::channel();
-    wasm_bindgen_futures::spawn_local(async move {
+    js_sys::futures::spawn_local(async move {
         let read = async {
             while let Some((bytes, _permit)) = rx.recv().await {
                 input.write_all(&bytes).await?;
@@ -113,8 +117,11 @@ pub async fn connect_with_policy(url: &str, policy: RpcSecurityPolicy) -> Result
             }
         };
         let result: Result<(), Status> = tokio::select! {
-            r=read=>r, r=write=>r,
-            r=status.wait_for(Option::is_some)=>Err(r.ok().and_then(|s|s.clone()).unwrap_or_else(||crate::close_status(None)))
+            result = read => result,
+            result = write => result,
+            result = status.wait_for(Option::is_some) => {
+                Err(result.ok().and_then(|s| s.clone()).unwrap_or_else(|| crate::close_status(None)))
+            }
         };
         if let Err(cause) = result {
             let _ = failed.send(cause.clone());
@@ -126,11 +133,11 @@ pub async fn connect_with_policy(url: &str, policy: RpcSecurityPolicy) -> Result
     });
     let (r, w) = tokio::io::split(rpc);
     tokio::select! {
-        result = Endpoint::connect_with_policy(r,w,Role::Client,policy) => {
+        result = Endpoint::connect_with_policy(r, w, Role::Client, policy) => {
             let endpoint = result?;
             let _ = attach.send(endpoint.client());
             Ok(endpoint)
         },
-        result = failure => Err(result.unwrap_or_else(|_|crate::close_status(None))),
+        result = failure => Err(result.unwrap_or_else(|_| crate::close_status(None))),
     }
 }
