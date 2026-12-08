@@ -42,12 +42,8 @@ impl Inner {
         let entry = self.connections.lock().unwrap().live.remove(&id);
         if let Some(entry) = entry {
             entry.client.0.close(Status::closed());
-            if let Some(callback) = entry.on_release
-                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err()
-            {
-                self.log.log(RpcLogLevel::Warning, || {
-                    "Connection release callback panicked".into()
-                });
+            if let Some(callback) = entry.on_release {
+                crate::notify_without_dying("on_release", &self.log, callback);
             }
             true
         } else {

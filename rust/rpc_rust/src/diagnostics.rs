@@ -11,20 +11,40 @@ pub enum RpcHealthLevel {
     Unhealthy,
     Closed,
 }
+impl RpcHealthLevel {
+    pub fn severity(self) -> u8 {
+        self as u8
+    }
+}
 #[derive(Clone, Debug)]
 pub struct RpcHealthStatus {
     pub component: String,
     pub level: RpcHealthLevel,
     pub message: String,
     pub timestamp: SystemTime,
+    pub details: serde_json::Map<String, serde_json::Value>,
 }
 impl RpcHealthStatus {
+    pub fn new(
+        component: impl Into<String>,
+        level: RpcHealthLevel,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            component: component.into(),
+            level,
+            message: message.into(),
+            timestamp: SystemTime::now(),
+            details: Default::default(),
+        }
+    }
     pub fn is_healthy(&self) -> bool {
         self.level == RpcHealthLevel::Healthy
     }
 }
 #[derive(Clone, Debug)]
 pub struct RpcEndpointHealth {
+    pub timestamp: SystemTime,
     pub endpoint_status: RpcHealthStatus,
     pub transport_status: RpcHealthStatus,
 }
@@ -33,19 +53,90 @@ impl RpcEndpointHealth {
         self.endpoint_status.is_healthy() && self.transport_status.is_healthy()
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RpcEndpointMetricsRole {
+    Base,
+    #[default]
+    Caller,
+    Responder,
+    Peer,
+}
 #[derive(Clone, Debug, Default)]
 pub struct RpcEndpointMetrics {
+    pub role: RpcEndpointMetricsRole,
     pub is_active: bool,
     pub transport_closed: bool,
+    pub transport_type: String,
     pub interceptor_count: usize,
     pub debug_label: Option<String>,
     pub pending_requests: usize,
     pub open_streams: usize,
     pub buffered_messages: usize,
     pub active_methods: BTreeMap<String, usize>,
+    pub tracked_methods: usize,
+    pub active_method_keys: Vec<String>,
+    pub metadata_streams: usize,
+    pub pre_bind_buffers: usize,
+    pub pre_method_buffered_bytes: usize,
+    pub registered_contracts: usize,
+    pub registered_methods: usize,
+    pub contract_keys: Vec<String>,
+    pub is_draining: bool,
+    pub is_listening: bool,
+    pub active_responders: usize,
+}
+pub type RpcCallerEndpointMetrics = RpcEndpointMetrics;
+pub type RpcResponderEndpointMetrics = RpcEndpointMetrics;
+pub type RpcPeerEndpointMetrics = RpcEndpointMetrics;
+impl RpcEndpointMetrics {
+    pub fn to_json(&self) -> serde_json::Value {
+        use RpcEndpointMetricsRole as Role;
+        let mut map = serde_json::json!({
+            "isActive":self.is_active, "interceptorCount": self.interceptor_count,
+            "transportClosed":self.transport_closed,"transportType":self.transport_type
+        });
+        if let Some(label) = &self.debug_label {
+            map["debugLabel"] = serde_json::json!(label);
+        }
+        if matches!(self.role, Role::Caller | Role::Peer) {
+            map["pendingRequests"] = self.pending_requests.into();
+            map["trackedMethods"] = self.tracked_methods.into();
+            if !self.active_method_keys.is_empty() {
+                map["activeMethodKeys"] = serde_json::json!(self.active_method_keys);
+            }
+        }
+        if matches!(self.role, Role::Responder | Role::Peer) {
+            map["isDraining"] = self.is_draining.into();
+            map["isListening"] = self.is_listening.into();
+            for (key, n) in [
+                ("registeredContracts", self.registered_contracts),
+                ("registeredMethods", self.registered_methods),
+                ("openStreams", self.open_streams),
+                ("preMethodBufferedBytes", self.pre_method_buffered_bytes),
+                ("metadataStreams", self.metadata_streams),
+                ("bufferedMessages", self.buffered_messages),
+                ("preBindBuffers", self.pre_bind_buffers),
+                ("activeResponders", self.active_responders),
+            ] {
+                map[key] = n.into();
+            }
+            if !self.contract_keys.is_empty() {
+                map["contractKeys"] = serde_json::json!(self.contract_keys);
+            }
+        }
+        map
+    }
+}
+impl serde::Serialize for RpcEndpointMetrics {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
 }
 pub struct RpcEndpointPingProtocol;
 impl RpcEndpointPingProtocol {
+    pub const SERVICE_NAME: &'static str = "_rpc.System";
+    pub const METHOD_NAME: &'static str = "Ping";
+    pub const METHOD_KEY: &'static str = "_rpc.System.Ping";
     pub const METHOD_PATH: &'static str = "/_rpc.System/Ping";
     pub const TIMESTAMP: &'static str = "x-rpc-pong-timestamp";
     pub const ENDPOINT: &'static str = "x-rpc-pong-endpoint";
@@ -86,9 +177,15 @@ impl RpcCallerEndpoint {
                 "Healthy".into()
             },
             timestamp: SystemTime::now(),
+            details: Default::default(),
         };
+        let mut endpoint_status = component("endpoint");
+        if let serde_json::Value::Object(details) = metrics.to_json() {
+            endpoint_status.details = details;
+        }
         RpcEndpointHealth {
-            endpoint_status: component("endpoint"),
+            timestamp: SystemTime::now(),
+            endpoint_status,
             transport_status: component("transport"),
         }
     }
@@ -110,13 +207,7 @@ impl RpcCallerEndpoint {
             .0
             .matching(service, method, request)
             .into_iter()
-            .filter(|(id, token)| {
-                if token.borrow().is_some() {
-                    return false;
-                }
-                client.0.terminate(*id, Status::new(1, reason));
-                true
-            })
+            .filter(|(id, token)| client.0.terminate(*id, token, Status::new(1, reason)))
             .count()
     }
     pub fn cancel_all(&self, reason: &str) -> usize {

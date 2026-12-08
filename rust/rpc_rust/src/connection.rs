@@ -45,7 +45,9 @@ struct Slot {
     path: String,
     request_id: Option<String>,
     budget: Arc<Semaphore>,
+    event_budget: Arc<Semaphore>,
     first_request: bool,
+    bound: bool,
     events: mpsc::Sender<Packet>,
     stop: watch::Sender<Option<Status>>,
     bytes: Window,
@@ -66,6 +68,7 @@ struct State {
 }
 
 pub(crate) struct Connection {
+    pub listening: std::sync::atomic::AtomicBool,
     pub log: std::sync::RwLock<crate::LogScope>,
     pub debug_label: std::sync::RwLock<Option<String>>,
     pub interceptors: crate::RpcInterceptors,
@@ -85,6 +88,7 @@ impl Connection {
             .effective_connection_buffer_bytes()
             .unwrap_or(Semaphore::MAX_PERMITS);
         Arc::new(Self {
+            listening: false.into(),
             log: Default::default(),
             debug_label: Default::default(),
             interceptors: Default::default(),
@@ -142,7 +146,11 @@ impl Connection {
                 path: metadata.path.clone().unwrap_or_default(),
                 request_id: metadata.get("x-request-id").map(str::to_owned),
                 budget: Arc::new(Semaphore::new(self.policy.effective_stream_buffer_bytes())),
+                event_budget: Arc::new(Semaphore::new(
+                    self.policy.max_buffered_messages_per_stream,
+                )),
                 first_request: false,
+                bound: false,
                 events,
                 stop,
                 bytes: Window::default(),
@@ -162,7 +170,7 @@ impl Connection {
                     _=end.changed()=>{},
                     _=crate::runtime::sleep(timeout)=>if let Some(c)=weak.upgrade() {
                         let timed_out=c.state.lock().unwrap().slots.get(&id).is_some_and(|s| !s.first_request && end.same_channel(&s.stop.subscribe()));
-                        if timed_out { c.terminate(id,Status::new(4,"Half-open stream timed out")); }
+                        if timed_out { c.terminate(id,&end,Status::new(4,"Half-open stream timed out")); }
                     }
                 }
             });
@@ -194,26 +202,57 @@ impl Connection {
         let mut methods = std::collections::BTreeMap::new();
         let mut pending = 0;
         let mut buffered = 0;
+        let mut incoming = 0;
+        let mut pre_bind_buffers = 0;
         for (&id, slot) in &state.slots {
             if self.role.owns(id) {
                 pending += 1;
                 *methods.entry(slot.path.clone()).or_default() += 1;
+            } else {
+                incoming += 1;
+                let queued = slot.events.capacity() != slot.events.max_capacity();
+                buffered += usize::from(queued);
+                pre_bind_buffers += usize::from(queued && !slot.bound);
             }
-            buffered += slot.events.max_capacity() - slot.events.capacity();
         }
         crate::RpcEndpointMetrics {
             is_active: state.closed.is_none(),
             transport_closed: state.closed.is_some(),
             debug_label: self.debug_label.read().unwrap().clone(),
             interceptor_count: self.interceptors.len(),
-            open_streams: state.slots.len(),
+            open_streams: incoming,
             pending_requests: pending,
+            transport_type: "RpcChannelTransport".into(),
+            tracked_methods: methods.len(),
+            active_method_keys: methods
+                .keys()
+                .map(|p| p.trim_start_matches('/').to_owned())
+                .collect(),
+            is_listening: self.listening.load(std::sync::atomic::Ordering::Acquire),
+            metadata_streams: incoming,
+            pre_bind_buffers,
             buffered_messages: buffered,
             active_methods: methods,
+            ..Default::default()
         }
     }
-    pub fn end(&self, id: u32, status: Status) -> bool {
+    pub fn bind(&self, id: u32, owner: &watch::Receiver<Option<Status>>) {
+        if let Some(slot) = self.state.lock().unwrap().slots.get_mut(&id)
+            && owner.borrow().is_none()
+        {
+            slot.bound = true;
+        }
+    }
+    pub fn end(
+        &self,
+        id: u32,
+        status: Status,
+        owner: Option<&watch::Receiver<Option<Status>>>,
+    ) -> bool {
         let mut state = self.state.lock().unwrap();
+        if owner.is_some_and(|rx| rx.borrow().is_some()) {
+            return false;
+        }
         state.ids.release_id(id);
         state.consumed.remove(&id);
         if let Some(slot) = state.slots.remove(&id) {
@@ -239,6 +278,25 @@ impl Connection {
     pub async fn emit(&self, frame: Frame) -> Result<(), Status> {
         self.output.send(frame).await.map_err(|_| Status::closed())
     }
+    /// Ordering with completion matters when the peer reuses a stream ID.
+    pub async fn emit_live(
+        &self,
+        frame: Frame,
+        owner: &watch::Receiver<Option<Status>>,
+    ) -> Result<(), Status> {
+        let mut stop = owner.clone();
+        let permit = tokio::select! {
+            biased;
+            result = stop.wait_for(Option::is_some) => return Err(result.ok().and_then(|s| s.clone()).filter(|s|s.code != 0).unwrap_or_else(Status::closed)),
+            permit = self.output.reserve()=>permit.map_err(|_|Status::closed())?,
+        };
+        let current = owner.borrow();
+        if current.is_some() {
+            return Err(Status::closed());
+        }
+        permit.send(frame);
+        Ok(())
+    }
     pub fn last_issued_id(&self) -> i64 {
         self.state.lock().unwrap().ids.last_issued_id()
     }
@@ -250,21 +308,47 @@ impl Connection {
             self.close(Status::limit("RPC control queue exhausted"));
         }
     }
-    pub fn terminate(&self, id: u32, status: Status) {
-        if self.end(id, status.clone()) {
-            self.try_emit(self.terminal(id, &status));
+    pub fn terminate(
+        &self,
+        id: u32,
+        owner: &watch::Receiver<Option<Status>>,
+        status: Status,
+    ) -> bool {
+        if self.end(id, status.clone(), Some(owner)) {
+            match self.terminal(id, &status) {
+                Ok(frame) => self.try_emit(frame),
+                Err(error) => self.close(error),
+            }
+            return true;
         }
+        false
     }
-    pub fn terminal(&self, id: u32, status: &Status) -> Frame {
+    pub fn terminal(&self, id: u32, status: &Status) -> Result<Frame, Status> {
         let mut meta = Metadata::default();
         if self.role.owns(id) {
             meta.push("x-rpc-client-cancelled", "true");
             meta.push("x-rpc-cancellation-reason", encode_message(&status.message));
             meta.push("grpc-status", "1");
         } else {
-            meta = status.trailers();
+            meta = status.trailers_with_limits(
+                self.policy.max_header_value_bytes,
+                self.policy.max_header_value_bytes,
+            );
         }
-        Frame::meta(id, &meta, true).expect("bounded ASCII status")
+        self.trailer_frame(id, &meta)
+    }
+    pub fn trailer_frame(&self, id: u32, meta: &Metadata) -> Result<Frame, Status> {
+        let encode = |m: &Metadata| Frame::meta_with_policy(id, m, true, &self.policy);
+        encode(meta).or_else(|original| {
+            let mut minimal = self.policy.status_only(meta).ok_or(original)?;
+            if self.role.owns(id) {
+                minimal.push("x-rpc-client-cancelled", "true");
+            }
+            encode(&minimal).or_else(|_| {
+                minimal.headers.retain(|(k, _)| k != "grpc-message");
+                encode(&minimal)
+            })
+        })
     }
     pub fn deadline(
         self: &Arc<Self>,
@@ -277,7 +361,7 @@ impl Connection {
             tokio::select! {
                 _ = closed.changed() => {},
                 _ = crate::runtime::sleep(timeout) => if let Some(conn) = weak.upgrade() {
-                    conn.terminate(id,Status::new(4,"RPC deadline exceeded"));
+                    conn.terminate(id,&closed,Status::new(4,"RPC deadline exceeded"));
                 }
             }
         });
@@ -299,6 +383,9 @@ impl Connection {
             };
             {
                 let mut state = self.state.lock().unwrap();
+                if closed.borrow().is_some() {
+                    return Err(Status::closed());
+                }
                 let seed = self.policy.initial_send_window_bytes;
                 let pool_seed = if state.grace_expired && !state.connection.advertised {
                     None
@@ -410,7 +497,7 @@ impl Connection {
             })
         }
     }
-    pub fn consumed(&self, id: u32, bytes: usize, end: bool) {
+    pub fn consumed(&self, id: u32, bytes: usize, end: bool, owner: Option<&Arc<Semaphore>>) {
         if bytes == 0 {
             return;
         }
@@ -421,7 +508,14 @@ impl Connection {
         if self.policy.flow_control_connection_window_bytes.is_some() {
             s.consumed.entry(0).or_default().0 += bytes as i64;
         }
-        if !end && s.slots.contains_key(&id) && self.policy.flow_control_window_bytes.is_some() {
+        if !end
+            && owner.is_some_and(|owner| {
+                s.slots
+                    .get(&id)
+                    .is_some_and(|slot| Arc::ptr_eq(&slot.event_budget, owner))
+            })
+            && self.policy.flow_control_window_bytes.is_some()
+        {
             let (n, messages) = s.consumed.entry(id).or_default();
             *n += bytes as i64;
             *messages += 1;
@@ -506,6 +600,7 @@ impl Connection {
                             meta.get("x-rpc-cancellation-reason").unwrap_or(""),
                         ),
                     ),
+                    None,
                 );
                 return Ok(());
             }
@@ -527,28 +622,38 @@ impl Connection {
                         slot.events.clone(),
                         slot.status.clone(),
                         slot.budget.clone(),
+                        slot.event_budget.clone(),
                     )
                 })
         };
         let is_data = frame.flags & 2 == 0;
         let wire_bytes = if is_data { frame.payload.len() } else { 0 };
-        let Some((sink, terminal, stream_budget)) = destination else {
+        let Some((sink, terminal, stream_budget, events)) = destination else {
             if wire_bytes > 0 && self.policy.flow_control_connection_window_bytes.is_some() {
                 self.emit(Self::grant(0, wire_bytes as i64, 0)).await?;
             }
             return Ok(());
         };
-        let cost = frame.payload.len();
+        let cost = metadata.as_ref().map_or(frame.payload.len(), |meta| {
+            meta.headers
+                .iter()
+                .map(|(k, v)| 64 + k.encode_utf16().count() + v.encode_utf16().count())
+                .sum::<usize>()
+                .max(frame.payload.len())
+        });
         let payload = if is_data {
             frame.payload
         } else {
             bytes::Bytes::new()
         };
         let permits = (
-            self.budget.clone().try_acquire_many_owned(cost as u32),
-            stream_budget.try_acquire_many_owned(cost as u32),
+            self.budget
+                .clone()
+                .try_acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX)),
+            stream_budget.try_acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX)),
+            events.try_acquire_many_owned(u32::from(wire_bytes > 0)),
         );
-        let (Ok(budget), Ok(stream_permit)) = permits else {
+        let (Ok(budget), Ok(stream_permit), Ok(event_permit)) = permits else {
             self.reject(id, Status::limit("RPC receive buffer full"))
                 .await?;
             if wire_bytes > 0 && self.policy.flow_control_connection_window_bytes.is_some() {
@@ -556,21 +661,30 @@ impl Connection {
             }
             return Ok(());
         };
-        let packet = Packet::new(self, id, payload, metadata, end, (budget, stream_permit));
+        let packet = Packet::new(
+            self,
+            id,
+            payload,
+            metadata,
+            end,
+            (budget, stream_permit),
+            event_permit,
+        );
         if sink.try_send(packet).is_err() {
             self.reject(id, Status::limit("Call buffer full")).await?;
         } else if self.role.owns(id) && end {
             self.end(
                 id,
                 terminal.unwrap_or_else(|| Status::invalid("Response ended without grpc-status")),
+                None,
             );
         }
         Ok(())
     }
-    async fn reject(&self, id: u32, status: Status) -> Result<(), Status> {
-        self.end(id, status.clone());
+    pub(crate) async fn reject(&self, id: u32, status: Status) -> Result<(), Status> {
+        self.end(id, status.clone(), None);
         if id != 0 {
-            self.emit(self.terminal(id, &status)).await?;
+            self.emit(self.terminal(id, &status)?).await?;
         }
         Ok(())
     }

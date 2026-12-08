@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use rpc_rust::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,7 +56,108 @@ async fn call_scope_disposes_once_in_reverse_registration_order() {
 struct Note {
     text: String,
 }
+#[tokio::test]
+async fn context_cancellation_releases_tracked_resources_and_streams() {
+    let token = RpcCancellationToken::new();
+    let context = RpcContext::default()
+        .with_cancellation(token.clone())
+        .with_timeout(Duration::from_secs(2));
+    let scope = RpcCallScope::from_context(&context, RpcCallScope::DEFAULT_DISPOSER_TIMEOUT);
+    let resource = scope.use_resource(Arc::new(AtomicUsize::new(0)), |v| async move {
+        v.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut tracked = scope.track(stream::iter([Ok(7)]).chain(stream::pending()));
+    assert_eq!(tracked.next().await.unwrap().unwrap(), 7);
+    let (observed, first) = tokio::sync::oneshot::channel();
+    let mut observed = Some(observed);
+    let listener = scope.listen(stream::iter([8]).chain(stream::pending()), move |v| {
+        observed.take().unwrap().send(v).unwrap();
+    });
+    assert_eq!(first.await.unwrap(), 8);
+    token.cancel("handler stopped");
+    tokio::time::timeout(Duration::from_secs(1), scope.done())
+        .await
+        .unwrap();
+    assert!(listener.is_aborted());
+    assert!(tracked.next().await.is_none());
+    assert_eq!(resource.load(Ordering::SeqCst), 1);
+    assert!(scope.cancellation_token().unwrap().is_cancelled());
+}
 rpc_contract! { Service("test.v1.Service"){ECHO:Unary("Echo",Note)->Note} }
+
+#[tokio::test]
+async fn in_memory_call_shapes_move_the_original_object_through_the_contract() {
+    type Object = Arc<Vec<u8>>;
+    const CODEC: RpcCodec<Object> = RpcCodec::new(
+        |_| panic!("unexpected encode"),
+        |_| panic!("unexpected decode"),
+    );
+    const ECHO: RpcMethod<Object, Object, Unary> =
+        RpcMethod::with_codecs("/Local/Echo", CODEC, CODEC);
+    const PUT: RpcMethod<Object, Object, ClientStreaming> =
+        RpcMethod::with_codecs("/Local/Put", CODEC, CODEC);
+    const WATCH: RpcMethod<Object, Object, ServerStreaming> =
+        RpcMethod::with_codecs("/Local/Watch", CODEC, CODEC);
+    const CHAT: RpcMethod<Object, Object, Bidirectional> =
+        RpcMethod::with_codecs("/Local/Chat", CODEC, CODEC);
+    let mut contract = RpcResponderContract::new();
+    contract
+        .add_unary_method(ECHO, |q, ctx| async move {
+            ctx.require_call_scope()?;
+            Ok(q)
+        })
+        .unwrap();
+    contract
+        .add_client_stream_method(
+            PUT,
+            |mut input, _| async move { input.next().await.unwrap() },
+        )
+        .unwrap();
+    contract
+        .add_server_stream_method(WATCH, |q, _| futures_util::stream::iter([Ok(q)]))
+        .unwrap();
+    contract
+        .add_bidirectional_method(CHAT, |input, _| input)
+        .unwrap();
+    let mut responder = RpcResponderEndpoint::new();
+    responder.register_service_contract(contract).unwrap();
+    let (a, b) =
+        RpcInMemoryPeer::pair(RpcResponderEndpoint::new(), responder, Default::default()).unwrap();
+    let obj = Arc::new(vec![42; 4096]);
+    let requests = || futures_util::stream::iter([obj.clone()]);
+    assert!(Arc::ptr_eq(
+        &obj,
+        &a.call_unary(ECHO, obj.clone(), Default::default())
+            .await
+            .unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &obj,
+        &a.call_client_stream(PUT, requests(), Default::default())
+            .await
+            .unwrap()
+    ));
+    let mut response = a
+        .call_server_stream(WATCH, obj.clone(), Default::default())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&obj, &response.next().await.unwrap().unwrap()));
+    drop(response);
+    let mut chat = a
+        .call_bidirectional_stream(CHAT, requests(), Default::default())
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&obj, &chat.next().await.unwrap().unwrap()));
+    b.close();
+    assert_eq!(chat.next().await.unwrap().unwrap_err().code, 14);
+    assert_eq!(
+        a.call_unary(ECHO, obj, Default::default())
+            .await
+            .unwrap_err()
+            .code,
+        14
+    );
+}
 
 #[tokio::test]
 async fn existing_caller_survives_transport_replacement_and_host_releases_once() {
@@ -151,9 +252,53 @@ async fn disconnect_cancels_pending_factory_and_dispose_is_permanent() {
     let token = attempts.recv().await.unwrap();
     connection.disconnect().await;
     assert!(token.is_cancelled());
+    connection.resume().await.unwrap();
     connection.dispose().await;
+    connection.resume().await.unwrap();
     connection.connect().await;
     assert_eq!(connection.metrics().connect_attempts, 1);
+}
+
+#[tokio::test]
+async fn connect_while_online_keeps_old_peer_until_new_handshake_finishes() {
+    let (tx, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let connection = RpcClientConnection::new(Default::default(), move |_| {
+        let (release, ready) = tokio::sync::oneshot::channel();
+        tx.send(release).unwrap();
+        async move {
+            ready.await.unwrap();
+            let (client, mut other) = Endpoint::pair(Default::default()).await?;
+            tokio::spawn(async move {
+                let _ = RpcResponderEndpoint::new().serve(&mut other).await;
+            });
+            Ok(client)
+        }
+    });
+    connection.connect().await;
+    attempts.recv().await.unwrap().send(()).unwrap();
+    connection.await_online().await.unwrap();
+    let caller = connection.caller();
+    connection.connect().await;
+    let release = attempts.recv().await.unwrap();
+    caller
+        .ping(RpcContext::default().with_timeout(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        connection
+            .subscribe()
+            .wait_for(|m| m.successful_connections == 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    caller
+        .ping(RpcContext::default().with_timeout(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    connection.dispose().await;
 }
 
 #[test]

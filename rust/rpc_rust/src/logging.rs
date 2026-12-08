@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 use tokio::sync::broadcast;
@@ -28,7 +25,7 @@ pub enum RpcLogLevel {
     Fatal,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct LogConfig {
     pub min_level: RpcLogLevel,
     pub scope_levels: BTreeMap<String, RpcLogLevel>,
@@ -65,9 +62,8 @@ pub enum LogRecordKind {
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(try_from = "Value", into = "Value")]
 pub struct LogRecord {
-    #[serde(flatten)]
     pub kind: LogRecordKind,
     pub scope: String,
     pub message: String,
@@ -79,6 +75,151 @@ pub struct LogRecord {
     pub span_id: Option<String>,
     pub parent_span_id: Option<String>,
     pub data: LogData,
+    pub error: Option<String>,
+    pub stack_trace: Option<String>,
+    pub events: Vec<LogRecord>,
+    pub links: Vec<String>,
+}
+impl LogRecord {
+    pub fn to_json(&self) -> Value {
+        let mut m = LogData::new();
+        m.insert("scope".into(), self.scope.clone().into());
+        for (k, v) in [
+            ("traceId", &self.trace_id),
+            ("spanId", &self.span_id),
+            ("error", &self.error),
+            ("stackTrace", &self.stack_trace),
+        ] {
+            if let Some(v) = v {
+                m.insert(k.into(), v.clone().into());
+            }
+        }
+        if !self.data.is_empty() {
+            m.insert("data".into(), self.data.clone().into());
+        }
+        match self.kind {
+            LogRecordKind::Event => {
+                m.insert("type".into(), "event".into());
+                m.insert("level".into(), serde_json::json!(self.level));
+                m.insert("message".into(), self.message.clone().into());
+                m.insert("timestamp".into(), (self.timestamp_micros / 1000).into());
+                if let Some(tag) = &self.tag {
+                    m.insert("tag".into(), tag.clone().into());
+                }
+                if let Some(id) = &self.request_id {
+                    m.insert("requestId".into(), id.clone().into());
+                }
+            }
+            LogRecordKind::SpanStart | LogRecordKind::Span { .. } => {
+                m.insert("name".into(), self.message.clone().into());
+                if let Some(id) = &self.parent_span_id {
+                    m.insert("parentSpanId".into(), id.clone().into());
+                }
+                if let LogRecordKind::Span {
+                    status,
+                    duration_micros,
+                } = self.kind
+                {
+                    m.insert("type".into(), "span".into());
+                    m.insert("endTime".into(), (self.timestamp_micros / 1000).into());
+                    m.insert(
+                        "startTime".into(),
+                        (self.timestamp_micros.saturating_sub(duration_micros) / 1000).into(),
+                    );
+                    m.insert("durationMs".into(), (duration_micros / 1000).into());
+                    m.insert("status".into(), serde_json::json!(status));
+                    if !self.events.is_empty() {
+                        m.insert(
+                            "events".into(),
+                            self.events.iter().map(Self::to_json).collect(),
+                        );
+                    }
+                } else {
+                    m.insert("type".into(), "spanStart".into());
+                    m.insert("timestamp".into(), (self.timestamp_micros / 1000).into());
+                    if !self.links.is_empty() {
+                        m.insert("links".into(), serde_json::json!(self.links));
+                    }
+                }
+            }
+        }
+        Value::Object(m)
+    }
+}
+impl From<LogRecord> for Value {
+    fn from(r: LogRecord) -> Self {
+        r.to_json()
+    }
+}
+impl TryFrom<Value> for LogRecord {
+    type Error = String;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        let map = value.as_object().ok_or("Expected a log record")?;
+        let string = |key: &str| map.get(key)?.as_str().map(str::to_owned);
+        let millis = |key: &str| map.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let (kind, timestamp, message) = match map.get("type").and_then(Value::as_str) {
+            Some("event") => (LogRecordKind::Event, millis("timestamp"), string("message")),
+            Some("spanStart") => (
+                LogRecordKind::SpanStart,
+                millis("timestamp"),
+                string("name"),
+            ),
+            Some("span") => {
+                let end = millis("endTime");
+                let duration = end.saturating_sub(millis("startTime")).saturating_mul(1000);
+                let status = if map.get("status").and_then(Value::as_str) == Some("error") {
+                    LogSpanStatus::Error
+                } else {
+                    LogSpanStatus::Ok
+                };
+                (
+                    LogRecordKind::Span {
+                        status,
+                        duration_micros: duration,
+                    },
+                    end,
+                    string("name"),
+                )
+            }
+            _ => return Err("Unknown log record type".into()),
+        };
+        Ok(Self {
+            kind,
+            scope: string("scope").unwrap_or_default(),
+            message: message.unwrap_or_default(),
+            level: map
+                .get("level")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(RpcLogLevel::Info),
+            timestamp_micros: timestamp.saturating_mul(1000),
+            tag: string("tag"),
+            trace_id: string("traceId"),
+            span_id: string("spanId"),
+            parent_span_id: string("parentSpanId"),
+            request_id: string("requestId"),
+            data: map
+                .get("data")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
+            error: string("error"),
+            stack_trace: string("stackTrace"),
+            events: map
+                .get("events")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|v| Self::try_from(v.clone()))
+                .collect::<Result<_, _>>()?,
+            links: map
+                .get("links")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        })
+    }
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -250,11 +391,32 @@ impl LogRedactor {
             _ => {}
         }
     }
+    fn redact_record(&self, record: &mut LogRecord) {
+        self.redact(&mut record.data);
+        record.message = self.redact_string(&record.message);
+        for field in [&mut record.error, &mut record.stack_trace]
+            .into_iter()
+            .flatten()
+        {
+            *field = self.redact_string(field);
+        }
+        for event in &mut record.events {
+            self.redact_record(event);
+        }
+    }
 }
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SamplingConfig {
     pub interval: Duration,
     pub max_per_interval: BTreeMap<RpcLogLevel, usize>,
+}
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(1),
+            max_per_interval: Default::default(),
+        }
+    }
 }
 #[derive(Default)]
 struct Pipeline {
@@ -263,7 +425,9 @@ struct Pipeline {
     enrichers: Vec<Arc<dyn LogEnricher>>,
     redactor: Option<Arc<LogRedactor>>,
     sampling: SamplingConfig,
-    samples: BTreeMap<RpcLogLevel, (RpcInstant, usize)>,
+    samples: BTreeMap<RpcLogLevel, usize>,
+    window_start: Option<RpcInstant>,
+    ambient_parent: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     spans: bool,
 }
 struct Logger {
@@ -291,6 +455,51 @@ impl LogController {
     pub fn set_config(&self, config: LogConfig) {
         self.0.pipeline.write().unwrap().config = config;
     }
+    pub fn config(&self) -> LogConfig {
+        self.0.pipeline.read().unwrap().config.clone()
+    }
+    pub fn set_ambient_parent(
+        &self,
+        parent: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    ) {
+        self.0.pipeline.write().unwrap().ambient_parent = parent;
+    }
+    pub fn set_scope_level(&self, name: impl Into<String>, level: RpcLogLevel) {
+        self.0
+            .pipeline
+            .write()
+            .unwrap()
+            .config
+            .scope_levels
+            .insert(name.into(), level);
+    }
+    pub fn clear_scope_level(&self, name: &str) {
+        self.0
+            .pipeline
+            .write()
+            .unwrap()
+            .config
+            .scope_levels
+            .remove(name);
+    }
+    pub fn set_tag_level(&self, name: impl Into<String>, level: RpcLogLevel) {
+        self.0
+            .pipeline
+            .write()
+            .unwrap()
+            .config
+            .tag_levels
+            .insert(name.into(), level);
+    }
+    pub fn clear_tag_level(&self, name: &str) {
+        self.0
+            .pipeline
+            .write()
+            .unwrap()
+            .config
+            .tag_levels
+            .remove(name);
+    }
     pub fn set_spans_enabled(&self, v: bool) {
         self.0.pipeline.write().unwrap().spans = v;
     }
@@ -298,6 +507,7 @@ impl LogController {
         let mut p = self.0.pipeline.write().unwrap();
         p.sampling = s;
         p.samples.clear();
+        p.window_start = Some(RpcInstant::now());
     }
     pub fn add_output(&self, output: Arc<dyn LogOutput>) {
         self.0.pipeline.write().unwrap().outputs.push(output);
@@ -370,14 +580,17 @@ impl LogController {
                 if let Some(max) = p.sampling.max_per_interval.get(&r.level).copied() {
                     let interval = p.sampling.interval;
                     let now = RpcInstant::now();
-                    let bucket = p.samples.entry(r.level).or_insert((now, 0));
-                    if now.duration_since(bucket.0) >= interval {
-                        *bucket = (now, 0);
+                    if p.window_start
+                        .is_none_or(|start| now.duration_since(start) >= interval)
+                    {
+                        p.window_start = Some(now);
+                        p.samples.clear();
                     }
-                    if bucket.1 >= max {
+                    let count = p.samples.entry(r.level).or_default();
+                    if *count >= max {
                         return;
                     }
-                    bucket.1 += 1;
+                    *count += 1;
                 }
             } else if !p.spans {
                 return;
@@ -391,13 +604,14 @@ impl LogController {
             }
         }
         if let Some(redactor) = redactor {
-            redactor.redact(&mut r.data);
-            r.message = redactor.redact_string(&r.message);
+            redactor.redact_record(&mut r);
         }
         for o in outputs {
-            if o.scope_filter().is_none_or(|s| r.scope.starts_with(s)) {
-                o.write(&r);
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if o.scope_filter().is_none_or(|s| r.scope.starts_with(s)) {
+                    o.write(&r);
+                }
+            }));
         }
         if let Some(s) = self.0.records.lock().unwrap().as_ref() {
             let _ = s.send(r);
@@ -413,6 +627,9 @@ pub struct LogScope {
     request: Option<String>,
     parent: Option<String>,
     data: LogData,
+    links: Vec<String>,
+    error: Option<String>,
+    stack_trace: Option<String>,
 }
 impl LogScope {
     pub fn noop() -> Self {
@@ -457,6 +674,11 @@ impl LogScope {
             );
         }
     }
+    pub fn with_error(mut self, error: impl Into<String>, stack_trace: Option<String>) -> Self {
+        self.error = Some(error.into());
+        self.stack_trace = stack_trace;
+        self
+    }
     fn emit(
         &self,
         level: RpcLogLevel,
@@ -466,49 +688,164 @@ impl LogScope {
         parent: Option<String>,
     ) {
         if let Some(c) = &self.controller {
-            c.add(LogRecord {
-                kind,
-                scope: self.name.clone(),
-                message,
-                level,
-                tag: self.tag.clone(),
-                request_id: self.request.clone(),
-                trace_id: self.trace.clone(),
-                span_id,
-                parent_span_id: parent,
-                timestamp_micros: web_time::SystemTime::now()
-                    .duration_since(web_time::SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros() as u64,
-                data: self.data.clone(),
-            });
+            c.add(self.record(level, message, kind, span_id, parent));
+        }
+    }
+    fn record(
+        &self,
+        level: RpcLogLevel,
+        message: String,
+        kind: LogRecordKind,
+        span_id: Option<String>,
+        parent: Option<String>,
+    ) -> LogRecord {
+        LogRecord {
+            kind,
+            scope: self.name.clone(),
+            message,
+            level,
+            tag: self.tag.clone(),
+            request_id: self.request.clone(),
+            trace_id: self.trace.clone(),
+            span_id,
+            parent_span_id: parent,
+            timestamp_micros: web_time::SystemTime::now()
+                .duration_since(web_time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64,
+            data: self.data.clone(),
+            error: self.error.clone(),
+            stack_trace: self.stack_trace.clone(),
+            links: self.links.clone(),
+            events: Vec::new(),
         }
     }
     pub fn start_span(&self, name: impl Into<String>) -> LogSpanHandle {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let active = self.controller.as_ref().is_some_and(|c| {
+        self.start_span_with_parent(name, None, &[])
+    }
+    pub fn start_span_with_parent(
+        &self,
+        name: impl Into<String>,
+        parent: Option<&str>,
+        links: &[String],
+    ) -> LogSpanHandle {
+        let state = self.controller.as_ref().and_then(|c| {
             let p = c.0.pipeline.read().unwrap();
-            p.spans && c.has_sinks(&p)
+            c.has_sinks(&p).then(|| (p.spans, p.ambient_parent.clone()))
         });
-        let inner = active.then(|| {
+        let mut handle = LogSpanHandle::default();
+        if let Some((spans, ambient)) = state {
+            if !spans {
+                handle.detached = Some(self.clone());
+                return handle;
+            }
+            let mut scope = self.clone();
+            let ambient = if parent.is_none() && scope.trace.is_none() && scope.parent.is_none() {
+                ambient.and_then(|get| get())
+            } else {
+                None
+            };
+            if let Some((trace, span)) = parent.or(ambient.as_deref()).and_then(parse_traceparent) {
+                scope.trace = Some(trace.into());
+                scope.parent = Some(span.into());
+            }
+            scope
+                .trace
+                .get_or_insert_with(|| format!("{:032x}", fastrand::u128(1..)));
+            scope.links = links
+                .iter()
+                .filter(|l| parse_traceparent(l).is_some())
+                .cloned()
+                .collect();
             let name = name.into();
-            let id = format!("{:016x}", NEXT.fetch_add(1, Ordering::Relaxed));
-            self.emit(
+            let id = format!("{:016x}", fastrand::u64(1..));
+            scope.emit(
                 RpcLogLevel::Info,
                 name.clone(),
                 LogRecordKind::SpanStart,
                 Some(id.clone()),
-                self.parent.clone(),
+                scope.parent.clone(),
             );
-            (self.clone(), name, id, RpcInstant::now())
-        });
-        LogSpanHandle { inner }
+            handle.inner = Some((scope, name, id, RpcInstant::now()));
+        }
+        handle
+    }
+    pub async fn with_span<T, E: std::fmt::Display>(
+        &self,
+        name: &str,
+        body: impl AsyncFnOnce(&mut LogSpanHandle) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut span = self.start_span(name);
+        let result = body(&mut span).await;
+        if let Err(e) = &result {
+            span.end_with_error(e.to_string(), None);
+        }
+        result
+    }
+    pub fn with_span_sync<T, E: std::fmt::Display>(
+        &self,
+        name: &str,
+        body: impl FnOnce(&mut LogSpanHandle) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut span = self.start_span(name);
+        let result = body(&mut span);
+        if let Err(e) = &result {
+            span.end_with_error(e.to_string(), None);
+        }
+        result
     }
 }
+fn parse_traceparent(value: &str) -> Option<(&str, &str)> {
+    let mut parts = value.split('-');
+    let (version, trace, span, flags) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    };
+    (parts.next().is_none()
+        && version == "00"
+        && trace.len() == 32
+        && span.len() == 16
+        && flags.len() == 2
+        && hex(trace)
+        && hex(span)
+        && hex(flags)
+        && trace.bytes().any(|b| b != b'0')
+        && span.bytes().any(|b| b != b'0'))
+    .then_some((trace, span))
+}
+#[derive(Default)]
 pub struct LogSpanHandle {
     inner: Option<(LogScope, String, String, RpcInstant)>,
+    detached: Option<LogScope>,
+    events: Vec<LogRecord>,
 }
 impl LogSpanHandle {
+    pub fn is_ended(&self) -> bool {
+        self.inner.is_none() && self.detached.is_none()
+    }
+    pub fn span_id(&self) -> Option<&str> {
+        self.inner.as_ref().map(|(_, _, id, _)| id.as_str())
+    }
+    pub fn name(&self) -> Option<&str> {
+        self.inner.as_ref().map(|(_, name, _, _)| name.as_str())
+    }
+    pub fn traceparent(&self) -> Option<String> {
+        let (scope, _, id, _) = self.inner.as_ref()?;
+        let parent = format!("00-{}-{id}-01", scope.trace.as_deref()?);
+        parse_traceparent(&parent).is_some().then_some(parent)
+    }
+    pub fn start_span(&self, name: impl Into<String>) -> Self {
+        if self.detached.is_some() {
+            return Self {
+                detached: self.detached.clone(),
+                inner: None,
+                events: Vec::new(),
+            };
+        }
+        self.scope().start_span(name)
+    }
     pub fn scope(&self) -> LogScope {
         self.inner
             .as_ref()
@@ -516,6 +853,7 @@ impl LogSpanHandle {
                 parent: Some(id.clone()),
                 ..scope.clone()
             })
+            .or_else(|| self.detached.clone())
             .unwrap_or_default()
     }
     pub fn add_data(&mut self, data: LogData) {
@@ -524,8 +862,9 @@ impl LogSpanHandle {
         }
     }
     pub fn end(&mut self, status: LogSpanStatus) {
+        self.detached.take();
         if let Some((scope, name, id, start)) = self.inner.take() {
-            scope.emit(
+            let mut record = scope.record(
                 RpcLogLevel::Info,
                 name,
                 LogRecordKind::Span {
@@ -535,11 +874,58 @@ impl LogSpanHandle {
                 Some(id),
                 scope.parent.clone(),
             );
+            record.events = std::mem::take(&mut self.events);
+            if let Some(c) = scope.controller {
+                c.add(record);
+            }
         }
+    }
+    pub fn is_enabled(&self, level: RpcLogLevel) -> bool {
+        self.inner
+            .as_ref()
+            .map(|(scope, ..)| scope)
+            .or(self.detached.as_ref())
+            .is_some_and(|s| s.is_enabled(level))
+    }
+    pub fn event(&mut self, level: RpcLogLevel, message: impl FnOnce() -> String, data: LogData) {
+        if !self.is_enabled(level) {
+            return;
+        }
+        let scope = self
+            .inner
+            .as_ref()
+            .map(|(scope, ..)| scope)
+            .or(self.detached.as_ref())
+            .unwrap();
+        let mut record = scope.record(
+            level,
+            message(),
+            LogRecordKind::Event,
+            self.span_id().map(str::to_owned),
+            None,
+        );
+        record.data = data;
+        if self.inner.is_some() {
+            self.events.push(record.clone());
+        }
+        if let Some(c) = &scope.controller {
+            c.add(record);
+        }
+    }
+    pub fn end_with_error(&mut self, error: impl Into<String>, stack_trace: Option<String>) {
+        if let Some((scope, ..)) = &mut self.inner {
+            scope.error = Some(error.into());
+            scope.stack_trace = stack_trace;
+        }
+        self.end(LogSpanStatus::Error);
     }
 }
 impl Drop for LogSpanHandle {
     fn drop(&mut self) {
-        self.end(LogSpanStatus::Ok);
+        self.end(if std::thread::panicking() {
+            LogSpanStatus::Error
+        } else {
+            LogSpanStatus::Ok
+        });
     }
 }

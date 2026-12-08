@@ -30,7 +30,9 @@ impl RpcCancellationToken {
         Self(watch::channel(None).0)
     }
     pub fn cancel(&self, reason: impl Into<String>) {
-        let status = Status::new(1, reason);
+        self.cancel_with(Status::new(1, reason));
+    }
+    pub(crate) fn cancel_with(&self, status: Status) {
         self.0.send_if_modified(|current| {
             if current.is_some() {
                 false
@@ -116,6 +118,8 @@ pub(crate) fn timeout_header(timeout: Duration) -> String {
 }
 #[derive(Clone)]
 pub struct RpcContext {
+    pub(crate) reconnect: Option<crate::RpcReconnectOutcome>,
+    pub(crate) direct: bool,
     pub log: crate::LogScope,
     pub call_scope: Option<crate::RpcCallScope>,
     pub metadata: Metadata,
@@ -123,7 +127,6 @@ pub struct RpcContext {
     pub trace_id: Option<String>,
     pub deadline: Option<RpcInstant>,
     pub cancellation_token: Option<RpcCancellationToken>,
-    closed: Option<watch::Receiver<Option<Status>>>,
     clock: Arc<dyn Fn() -> RpcInstant + Send + Sync>,
     values: HashMap<u64, Arc<dyn Any + Send + Sync>>,
     credentials: HashSet<String>,
@@ -131,6 +134,8 @@ pub struct RpcContext {
 impl Default for RpcContext {
     fn default() -> Self {
         Self {
+            direct: false,
+            reconnect: None,
             log: crate::LogScope::noop(),
             call_scope: None,
             metadata: Metadata::default(),
@@ -138,7 +143,6 @@ impl Default for RpcContext {
             trace_id: None,
             deadline: None,
             cancellation_token: None,
-            closed: None,
             clock: Arc::new(RpcInstant::now),
             values: HashMap::new(),
             credentials: HashSet::new(),
@@ -146,6 +150,21 @@ impl Default for RpcContext {
     }
 }
 impl RpcContext {
+    pub fn with_headers(headers: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self::default().with_additional_headers(headers)
+    }
+    pub fn with_additional_headers(
+        mut self,
+        headers: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        for (name, value) in headers {
+            self = self.with_header(&name, &value);
+        }
+        self
+    }
+    pub fn is_valid(&self) -> bool {
+        !self.is_expired() && !self.is_cancelled()
+    }
     pub fn with_log(mut self, scope: crate::LogScope) -> Self {
         self.log = scope;
         self
@@ -156,8 +175,22 @@ impl RpcContext {
             .ok_or_else(|| Status::invalid("No responder call scope on this context"))
     }
     pub(crate) fn incoming(call: &Call) -> Self {
+        let token = RpcCancellationToken::new();
+        let incoming = token.clone();
+        let closed = call.receiver.closed.clone();
+        crate::runtime::spawn(async move {
+            let status = wait(closed).await;
+            incoming.cancel_with(if status.code == 0 {
+                Status::new(1, "Call completed")
+            } else {
+                status
+            });
+        });
+        Self::from_metadata(&call.metadata, token)
+    }
+    pub fn from_metadata(metadata: &Metadata, token: RpcCancellationToken) -> Self {
         let mut ctx = Self::default();
-        for (k, v) in &call.metadata.headers {
+        for (k, v) in &metadata.headers {
             if k.starts_with(':')
                 || matches!(k.as_str(), "content-type" | "te")
                 || (k.starts_with("grpc-")
@@ -184,23 +217,6 @@ impl RpcContext {
                 .map(str::to_owned)
                 .unwrap_or_else(|| trace_for(&ctx.request_id)),
         );
-        let token = RpcCancellationToken::new();
-        let incoming = token.clone();
-        let closed = call.receiver.closed.clone();
-        crate::runtime::spawn(async move {
-            let status = wait(closed).await;
-            incoming.0.send_if_modified(|current| {
-                if current.is_some() {
-                    return false;
-                }
-                *current = Some(if status.code == 0 {
-                    Status::new(1, "Call completed")
-                } else {
-                    status
-                });
-                true
-            });
-        });
         ctx.cancellation_token = Some(token);
         if let Some(d) = ctx.metadata.get("grpc-timeout").and_then(parse_timeout) {
             ctx = ctx.with_timeout(d);
@@ -286,25 +302,13 @@ impl RpcContext {
         if let Some(t) = &self.cancellation_token {
             t.throw_if_cancelled()?;
         }
-        if let Some(s) = self.closed.as_ref().and_then(|rx| rx.borrow().clone()) {
-            return Err(s);
-        }
         Ok(())
     }
     pub async fn cancelled(&self) -> Status {
-        let token = async {
-            match &self.cancellation_token {
-                Some(t) => t.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
-        let peer = async {
-            match &self.closed {
-                Some(rx) => wait(rx.clone()).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! { s=token=>s,s=peer=>s }
+        match &self.cancellation_token {
+            Some(t) => t.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
     pub fn sanitized(&self) -> Self {
         let mut clean = Self::default().with_trace_id(
@@ -346,12 +350,7 @@ impl RpcContext {
     pub(crate) async fn open(&self, client: &crate::Client, path: &str) -> Result<Call, Status> {
         self.open_with_end(client, path, false).await
     }
-    pub(crate) async fn open_with_end(
-        &self,
-        client: &crate::Client,
-        path: &str,
-        end: bool,
-    ) -> Result<Call, Status> {
+    pub fn outgoing_metadata(&self) -> Result<Metadata, Status> {
         self.check_cancelled()?;
         let mut meta = self.metadata.clone();
         meta.headers.retain(|(k, _)| {
@@ -368,14 +367,7 @@ impl RpcContext {
                 )
         });
         for (k, v) in &meta.headers {
-            if matches!(
-                k.as_str(),
-                "connection" | "keep-alive" | "proxy-connection" | "upgrade" | "transfer-encoding"
-            ) || v.starts_with([' ', '\t'])
-                || v.ends_with([' ', '\t'])
-            {
-                return Err(Status::new(3, "Invalid user metadata"));
-            }
+            crate::RpcHeaders::check_user_header(k, v)?;
         }
         meta.set("x-request-id", &self.request_id);
         meta.set(
@@ -390,6 +382,15 @@ impl RpcContext {
             }
             meta.set("grpc-timeout", timeout_header(d));
         }
+        Ok(meta)
+    }
+    pub(crate) async fn open_with_end(
+        &self,
+        client: &crate::Client,
+        path: &str,
+        end: bool,
+    ) -> Result<Call, Status> {
+        let meta = self.outgoing_metadata()?;
         let deadline = async {
             if let Some(duration) = self.remaining_time() {
                 crate::runtime::sleep(duration).await;
@@ -402,13 +403,16 @@ impl RpcContext {
             error = self.cancelled() => return Err(error),
             _ = deadline => return Err(Status::new(4, "RPC deadline exceeded")),
         };
-        if self.closed.is_some() || self.cancellation_token.is_some() {
+        if self.cancellation_token.is_some() {
             let ctx = self.clone();
             let id = call.sender.id;
             let conn = Arc::downgrade(&client.0);
             let mut closed = call.receiver.closed.clone();
             crate::runtime::spawn(async move {
-                tokio::select! { _=closed.wait_for(Option::is_some)=>{}, status=ctx.cancelled()=>if let Some(conn)=conn.upgrade(){conn.terminate(id,status);} }
+                let status = tokio::select! { _=closed.wait_for(Option::is_some)=>return, status=ctx.cancelled()=>status };
+                if let Some(conn) = conn.upgrade() {
+                    conn.terminate(id, &closed, status);
+                }
             });
         }
         Ok(call)

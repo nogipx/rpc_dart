@@ -118,7 +118,8 @@ fn take_string(b: &mut &[u8], n: usize) -> Result<String, Status> {
     Ok(s.strip_prefix('\u{feff}').unwrap_or(s).to_owned())
 }
 
-pub(crate) struct Frame {
+/// One multiplexed transport frame. The payload contains data or encoded metadata.
+pub struct Frame {
     pub id: u32,
     pub flags: u8,
     pub payload: Bytes,
@@ -158,29 +159,6 @@ impl Frame {
     }
     pub fn end(&self) -> bool {
         self.flags & 1 != 0
-    }
-    pub async fn read(
-        r: &mut (impl AsyncRead + Unpin),
-        policy: &RpcSecurityPolicy,
-    ) -> Result<Self, Status> {
-        let mut h = [0; 9];
-        r.read_exact(&mut h).await?;
-        let len = u32::from_be_bytes(h[5..9].try_into().unwrap()) as usize;
-        let limit = if h[4] & 2 != 0 {
-            policy.max_metadata_bytes
-        } else {
-            policy.effective_max_buffered_bytes()
-        };
-        if len > limit {
-            return Err(Status::limit("Channel frame exceeds size limit"));
-        }
-        let mut payload = vec![0; len];
-        r.read_exact(&mut payload).await?;
-        Ok(Self {
-            id: u32::from_be_bytes(h[..4].try_into().unwrap()),
-            flags: h[4],
-            payload: payload.into(),
-        })
     }
     pub async fn write(&self, w: &mut (impl AsyncWrite + Unpin)) -> Result<(), Status> {
         let mut h = [0; 9];

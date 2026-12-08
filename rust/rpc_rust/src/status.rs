@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
-use crate::{Metadata, RpcErrorDetail, RpcRetryInfo, decode_rpc_status, encode_rpc_status};
+use crate::{
+    Metadata, RpcErrorDetail, RpcRetryInfo, RpcSecurityPolicy, decode_rpc_status, encode_rpc_status,
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
@@ -29,6 +31,27 @@ pub enum RpcStatus {
     Unauthenticated = 16,
 }
 impl RpcStatus {
+    pub fn grpc_name(self) -> &'static str {
+        [
+            "OK",
+            "CANCELLED",
+            "UNKNOWN",
+            "INVALID_ARGUMENT",
+            "DEADLINE_EXCEEDED",
+            "NOT_FOUND",
+            "ALREADY_EXISTS",
+            "PERMISSION_DENIED",
+            "RESOURCE_EXHAUSTED",
+            "FAILED_PRECONDITION",
+            "ABORTED",
+            "OUT_OF_RANGE",
+            "UNIMPLEMENTED",
+            "INTERNAL",
+            "UNAVAILABLE",
+            "DATA_LOSS",
+            "UNAUTHENTICATED",
+        ][self as usize]
+    }
     pub fn from_code(code: i32) -> Self {
         Self::try_from(code).unwrap_or(Self::Unknown)
     }
@@ -58,6 +81,7 @@ pub struct Status {
     pub code: u8,
     pub message: String,
     pub details: Vec<RpcErrorDetail>,
+    peer_fault: bool,
 }
 
 impl Status {
@@ -66,11 +90,19 @@ impl Status {
             code: if code <= 16 { code } else { 2 },
             message: message.into(),
             details: Vec::new(),
+            peer_fault: false,
         }
     }
 
     pub fn status_code(&self) -> RpcStatus {
         RpcStatus::from_code(self.code.into())
+    }
+    pub fn is_fault(&self) -> bool {
+        !self.peer_fault && self.status_code().is_fault()
+    }
+    pub fn from_peer_input(mut self) -> Self {
+        self.peer_fault = true;
+        self
     }
     pub fn with_details(mut self, details: Vec<RpcErrorDetail>) -> Self {
         self.details = details;
@@ -97,6 +129,16 @@ impl Status {
         self.trailers_with_limit(1024)
     }
     pub fn trailers_with_limit(&self, message_limit: usize) -> Metadata {
+        self.trailers_with_limits(
+            message_limit,
+            RpcSecurityPolicy::default().max_header_value_bytes,
+        )
+    }
+    pub(crate) fn trailers_with_limits(
+        &self,
+        message_limit: usize,
+        details_limit: usize,
+    ) -> Metadata {
         let mut m = Metadata::default();
         m.push("grpc-status", self.code.to_string());
         if !self.message.is_empty() {
@@ -107,7 +149,7 @@ impl Status {
         }
         if !self.details.is_empty() {
             let value = STANDARD.encode(encode_rpc_status(self));
-            if value.len() <= 8192 {
+            if value.len() <= details_limit {
                 m.push("grpc-status-details-bin", value);
             }
         }
@@ -142,6 +184,23 @@ impl Status {
     pub(crate) fn closed() -> Self {
         Self::new(14, "RPC connection closed")
     }
+}
+pub const INTERNAL_ERROR_WIRE_MESSAGE: &str = "Internal server error";
+pub fn is_fault_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<Status>().is_none_or(Status::is_fault)
+}
+pub fn wire_status_for(error: &(dyn std::error::Error + 'static)) -> Status {
+    error
+        .downcast_ref::<Status>()
+        .cloned()
+        .unwrap_or_else(|| Status::new(13, INTERNAL_ERROR_WIRE_MESSAGE))
+}
+pub fn request_ended_mid_message() -> Status {
+    Status::invalid("Request stream closed mid-message: the last gRPC frame is incomplete")
+        .from_peer_input()
+}
+pub fn response_ended_mid_message() -> Status {
+    Status::invalid("Response stream ended mid-message: the last gRPC frame is incomplete")
 }
 
 impl fmt::Display for Status {

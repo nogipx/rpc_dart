@@ -79,16 +79,22 @@ impl RpcInterceptor for RpcRetryInterceptor {
         let backoff = self.backoff.clone();
         let retry_on = self.retry_on.clone();
         Box::pin(async move {
-            let request = input.into_one().await?;
+            let mut request = input.into_one().await?;
             for attempt in 0..max {
-                let result = next(call.clone(), RpcPayload::One(request.clone())).await;
+                let retry = if attempt + 1 < max {
+                    request.try_clone()
+                } else {
+                    None
+                };
+                let result = next(call.clone(), RpcPayload::One(request)).await;
                 let err = match result {
                     Ok(value) => return Ok(value),
                     Err(e) => e,
                 };
-                if attempt + 1 == max || !retry_on(&err) {
+                let Some(next_request) = retry.filter(|_| retry_on(&err)) else {
                     return Err(err);
-                }
+                };
+                request = next_request;
                 let delay = err
                     .retry_info()
                     .filter(|d| d.delay_micros > 0)
@@ -98,6 +104,22 @@ impl RpcInterceptor for RpcRetryInterceptor {
                     return Err(err);
                 }
                 tokio::select! { _=crate::runtime::sleep(delay)=>{}, e=call.context.cancelled()=>return Err(e) }
+                if err.code == 14
+                    && let Some(connection) = &call.context.reconnect
+                {
+                    let deadline = async {
+                        if let Some(duration) = call.context.remaining_time() {
+                            crate::runtime::sleep(duration).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        _=connection.await_reconnect()=>{},
+                        e=call.context.cancelled()=>return Err(e),
+                        _=deadline=>return Err(Status::new(4,"RPC deadline exceeded")),
+                    }
+                }
             }
             unreachable!("at least one attempt")
         })

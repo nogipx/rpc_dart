@@ -15,6 +15,11 @@ impl<T> RpcPrimitiveMessage<T> {
         Self { value }
     }
 }
+impl<T> From<T> for RpcPrimitiveMessage<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
 pub type RpcBool = RpcPrimitiveMessage<bool>;
 pub type RpcString = RpcPrimitiveMessage<String>;
 pub type RpcInt = RpcPrimitiveMessage<i64>;

@@ -119,6 +119,52 @@ pub struct RpcClientConnection {
     metrics: watch::Receiver<RpcClientConnectionMetrics>,
     caller: RpcCallerEndpoint,
 }
+#[derive(Clone)]
+pub struct RpcReconnectOutcome {
+    metrics: watch::Receiver<RpcClientConnectionMetrics>,
+    source: watch::Receiver<Option<Client>>,
+}
+impl RpcReconnectOutcome {
+    pub(crate) fn new(
+        metrics: watch::Receiver<RpcClientConnectionMetrics>,
+        source: watch::Receiver<Option<Client>>,
+    ) -> Self {
+        Self { metrics, source }
+    }
+    pub async fn await_reconnect(&self) -> crate::RpcHealthStatus {
+        use RpcClientConnectionState as State;
+        let mut metrics = self.metrics.clone();
+        let baseline = metrics.borrow().clone();
+        if self
+            .source
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.0.shutdown.borrow().is_none())
+        {
+            return crate::RpcHealthStatus::new(
+                "transport",
+                crate::RpcHealthLevel::Healthy,
+                "Connected",
+            );
+        }
+        let ready = metrics
+            .wait_for(|s| {
+                s.successful_connections > baseline.successful_connections
+                    || s.failed_attempts > baseline.failed_attempts
+                    || s.is_suspended
+                    || s.is_disposed
+                    || matches!(s.state, State::Idle | State::Disconnected)
+            })
+            .await;
+        let level = match ready {
+            Ok(s) if s.is_disposed => crate::RpcHealthLevel::Closed,
+            Ok(s) if s.is_connected => crate::RpcHealthLevel::Healthy,
+            Ok(_) => crate::RpcHealthLevel::Unhealthy,
+            Err(_) => crate::RpcHealthLevel::Closed,
+        };
+        crate::RpcHealthStatus::new("transport", level, "Reconnect attempt completed")
+    }
+}
 impl RpcClientConnection {
     pub fn new<F, Fut>(options: RpcClientConnectionOptions, factory: F) -> Self
     where
@@ -128,7 +174,7 @@ impl RpcClientConnection {
         let (commands, inbox) = mpsc::unbounded_channel();
         let (published, metrics) = watch::channel(Default::default());
         let (live, source) = watch::channel(None);
-        let caller = RpcCallerEndpoint::managed(source);
+        let caller = RpcCallerEndpoint::managed(source, metrics.clone());
         let actor = Manager {
             options,
             factory: Arc::new(move |t| factory(t).boxed()),
@@ -140,6 +186,7 @@ impl RpcClientConnection {
             attempt: None,
             ping_waiters: Vec::new(),
             work: pending().boxed(),
+            monitor: pending().boxed(),
             heartbeat: pending().boxed(),
             probe: None,
         };
@@ -182,8 +229,21 @@ impl RpcClientConnection {
     }
     pub async fn resume(&self) -> Result<(), Status> {
         self.control(Action::Resume).await;
-        if self.metrics().is_connected && self.ping().await.is_ok() {
+        let metrics = self.metrics();
+        if metrics.is_disposed
+            || matches!(
+                metrics.state,
+                RpcClientConnectionState::Idle | RpcClientConnectionState::Disconnected
+            )
+        {
             return Ok(());
+        }
+        if metrics.is_connected {
+            match self.ping().await {
+                Ok(_) => return Ok(()),
+                Err(e) if e.code == 8 => return Ok(()),
+                Err(_) => {}
+            }
         }
         self.await_online().await
     }
@@ -229,6 +289,7 @@ struct Manager {
     opened: Option<RpcInstant>,
     attempt: Option<(RpcCancellationToken, RpcInstant)>,
     work: BoxFuture<'static, Event>,
+    monitor: BoxFuture<'static, Event>,
     heartbeat: BoxFuture<'static, Event>,
     probe: Option<BoxFuture<'static, Pong>>,
     ping_waiters: Vec<oneshot::Sender<Pong>>,
@@ -239,6 +300,7 @@ impl Manager {
             let event = tokio::select! {
                 cmd = inbox.recv() => Event::Command(cmd),
                 e = &mut self.work => e,
+                e = &mut self.monitor => e,
                 e = &mut self.heartbeat => e,
                 p = async { self.probe.as_mut().unwrap().await }, if self.probe.is_some() => Event::Pong(p),
             };
@@ -297,10 +359,15 @@ impl Manager {
         match action {
             Action::Connect | Action::Force => {
                 self.metrics.is_suspended = false;
-                if matches!(self.metrics.state, State::Connecting { .. }) {
+                if self.attempt.is_some() || self.metrics.state == State::Offline {
                     return;
                 }
-                self.detach();
+                if matches!(action, Action::Force) {
+                    self.detach();
+                } else {
+                    self.heartbeat = pending().boxed();
+                    self.finish_ping(Err(Status::new(1, "Connection maintenance stopped")));
+                }
                 self.metrics.reconnect_attempts = 0;
                 self.open();
             }
@@ -312,6 +379,13 @@ impl Manager {
             }
             Action::Suspend(disconnect) => {
                 self.metrics.is_suspended = true;
+                if let Some((token, _)) = self.attempt.take() {
+                    token.cancel("Connection suspended");
+                    self.work = pending().boxed();
+                    if self.metrics.is_connected {
+                        self.metrics.state = State::Online;
+                    }
+                }
                 self.heartbeat = pending().boxed();
                 self.finish_ping(Err(Status::new(1, "Connection suspended")));
                 if disconnect || !self.metrics.is_connected {
@@ -364,6 +438,7 @@ impl Manager {
         }.boxed();
     }
     fn attach(&mut self, mut endpoint: Endpoint) {
+        self.detach_live();
         let client = endpoint.client();
         client.0.resume_after(self.watermark);
         let mut closed = client.0.shutdown.subscribe();
@@ -377,7 +452,8 @@ impl Manager {
         self.metrics.is_connected = true;
         self.metrics.state = RpcClientConnectionState::Online;
         self.metrics.successful_connections += 1;
-        self.work = async move {
+        self.work = pending().boxed();
+        self.monitor = async move {
             let error = closed
                 .wait_for(Option::is_some)
                 .await
@@ -393,17 +469,21 @@ impl Manager {
         if let Some((token, _)) = self.attempt.take() {
             token.cancel("Connection stopped");
         }
+        self.work = pending().boxed();
+        self.metrics.reconnect_delay = None;
+        self.detach_live();
+    }
+    fn detach_live(&mut self) {
         if let Some(client) = self.live.send_replace(None) {
             client.0.close(Status::closed());
             self.watermark = client.0.last_issued_id();
         }
-        self.work = pending().boxed();
+        self.monitor = pending().boxed();
         self.heartbeat = pending().boxed();
         self.finish_ping(Err(Status::closed()));
         self.opened = None;
         self.metrics.is_connected = false;
         self.metrics.opened_at = None;
-        self.metrics.reconnect_delay = None;
     }
     fn dropped(&mut self, error: Status) {
         if self
@@ -413,6 +493,11 @@ impl Manager {
             self.metrics.reconnect_attempts = 0;
         }
         self.metrics.connection_drops += 1;
+        if self.attempt.is_some() || self.metrics.state == RpcClientConnectionState::Offline {
+            self.detach_live();
+            self.metrics.last_error = Some(error);
+            return;
+        }
         self.detach();
         self.retry(error);
     }

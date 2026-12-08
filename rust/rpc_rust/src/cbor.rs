@@ -26,6 +26,12 @@ pub fn encode(doc: &Document) -> Result<Vec<u8>, Status> {
     put_map(&mut out, doc, 0)?;
     Ok(out)
 }
+/// Encode any supported CBOR value, including a scalar or an array at the root.
+pub fn encode_value(value: &Value) -> Result<Vec<u8>, Status> {
+    let mut bytes = Vec::new();
+    put(&mut bytes, value, 0)?;
+    Ok(bytes)
+}
 fn head(out: &mut Vec<u8>, kind: u8, n: u64) {
     let base = kind << 5;
     match n {
@@ -95,7 +101,8 @@ fn put(out: &mut Vec<u8>, v: &Value, depth: usize) -> Result<(), Status> {
 pub fn decode(bytes: &[u8]) -> Result<Document, Status> {
     decode_with_limit(bytes, ITEM_LIMIT.get())
 }
-thread_local! { static ITEM_LIMIT: std::cell::Cell<usize> = const {std::cell::Cell::new(1024*1024)}; }
+pub const DEFAULT_MAX_ITEMS: usize = 1024 * 1024;
+thread_local! { static ITEM_LIMIT: std::cell::Cell<usize> = const {std::cell::Cell::new(DEFAULT_MAX_ITEMS)}; }
 pub(crate) fn with_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
     struct Reset(usize);
     impl Drop for Reset {
@@ -108,17 +115,24 @@ pub(crate) fn with_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
 }
 /// Decode using a caller-supplied maximum count of containers, keys, and values.
 pub fn decode_with_limit(bytes: &[u8], items: usize) -> Result<Document, Status> {
-    let mut r = Reader { bytes, items };
     if bytes.first().map(|b| b >> 5) != Some(5) {
         return Err(invalid());
     }
-    let Value::Map(doc) = r.value(0)? else {
+    let Value::Map(doc) = decode_value(bytes, Some(items))? else {
         return Err(invalid());
     };
+    Ok(doc)
+}
+pub fn decode_value(bytes: &[u8], max_items: Option<usize>) -> Result<Value, Status> {
+    let mut r = Reader {
+        bytes,
+        items: max_items.unwrap_or_else(|| ITEM_LIMIT.get()),
+    };
+    let value = r.value(0)?;
     if !r.bytes.is_empty() {
         return Err(invalid());
     }
-    Ok(doc)
+    Ok(value)
 }
 fn invalid() -> Status {
     Status::new(3, "Invalid CBOR document")

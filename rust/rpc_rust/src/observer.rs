@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
 use crate::{
-    Bytes, RpcCallInfo, RpcContext, RpcInstant, RpcInterceptor, RpcInterceptorFuture, RpcNext,
-    RpcPayload, RpcStream, Status,
+    RpcCallInfo, RpcContext, RpcInstant, RpcInterceptor, RpcInterceptorFuture, RpcNext, RpcPayload,
+    RpcStream, RpcValue, Status,
 };
 use futures_util::Stream;
 use std::{
@@ -18,6 +18,15 @@ pub enum RpcCallOutcome {
     Failed(Status),
     Cancelled,
 }
+impl RpcCallOutcome {
+    fn from_error(error: &Status) -> Self {
+        if error.code == 1 {
+            Self::Cancelled
+        } else {
+            Self::Failed(error.clone())
+        }
+    }
+}
 pub trait RpcCallObserver: Send + Sync + 'static {
     type State: Send + 'static;
     fn observes(&self, _: &RpcCallInfo) -> bool {
@@ -26,6 +35,13 @@ pub trait RpcCallObserver: Send + Sync + 'static {
     fn on_call_start(&self, call: &RpcCallInfo) -> Self::State;
     fn context_for(&self, _: &Self::State, ctx: RpcContext) -> RpcContext {
         ctx
+    }
+    fn run_call(
+        &self,
+        _: &Self::State,
+        call: crate::RpcInterceptorFuture,
+    ) -> crate::RpcInterceptorFuture {
+        call
     }
     fn on_response_message(&self, _: &mut Self::State) {}
     fn on_response_error(&self, _: &mut Self::State, _: &Status) {}
@@ -36,6 +52,7 @@ struct Observation<O: RpcCallObserver> {
     observer: Arc<O>,
     state: Option<O::State>,
     start: RpcInstant,
+    last_error: Option<RpcCallOutcome>,
 }
 impl<O: RpcCallObserver> Observation<O> {
     fn message(&mut self) {
@@ -44,11 +61,18 @@ impl<O: RpcCallObserver> Observation<O> {
         }
     }
     fn end(&mut self, outcome: RpcCallOutcome) {
-        if let Some(mut s) = self.state.take() {
-            if let RpcCallOutcome::Failed(err) = &outcome {
-                self.observer.on_response_error(&mut s, err);
-            }
-            self.observer.on_call_end(s, outcome, self.start.elapsed());
+        if let Some(s) = self.state.take() {
+            self.observer.on_call_end(
+                s,
+                self.last_error.take().unwrap_or(outcome),
+                self.start.elapsed(),
+            );
+        }
+    }
+    fn stream_error(&mut self, e: &Status) {
+        if let Some(s) = &mut self.state {
+            self.observer.on_response_error(s, e);
+            self.last_error = Some(RpcCallOutcome::from_error(e));
         }
     }
 }
@@ -58,17 +82,17 @@ impl<O: RpcCallObserver> Drop for Observation<O> {
     }
 }
 struct Observed<O: RpcCallObserver> {
-    source: RpcStream<Bytes>,
+    source: RpcStream<RpcValue>,
     observation: Observation<O>,
 }
 impl<O: RpcCallObserver> Unpin for Observed<O> {}
 impl<O: RpcCallObserver> Stream for Observed<O> {
-    type Item = Result<Bytes, Status>;
+    type Item = Result<RpcValue, Status>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let next = self.source.as_mut().poll_next(cx);
         match &next {
             Poll::Ready(Some(Ok(_))) => self.observation.message(),
-            Poll::Ready(Some(Err(e))) => self.observation.end(RpcCallOutcome::Failed(e.clone())),
+            Poll::Ready(Some(Err(e))) => self.observation.stream_error(e),
             Poll::Ready(None) => self.observation.end(RpcCallOutcome::Succeeded),
             Poll::Pending => {}
         }
@@ -88,15 +112,16 @@ impl<O: RpcCallObserver> RpcInterceptor for RpcCallObserverInterceptor<O> {
         let observer = self.0.clone();
         let state = observer.on_call_start(&info);
         info.context = observer.context_for(&state, info.context);
+        let future = observer.run_call(&state, Box::pin(async move { next(info, input).await }));
         let mut observation = Observation {
             observer,
             state: Some(state),
             start: RpcInstant::now(),
+            last_error: None,
         };
         Box::pin(async move {
-            match next(info, input).await {
+            match future.await {
                 Ok(RpcPayload::One(b)) => {
-                    observation.message();
                     observation.end(RpcCallOutcome::Succeeded);
                     Ok(RpcPayload::One(b))
                 }
@@ -105,7 +130,7 @@ impl<O: RpcCallObserver> RpcInterceptor for RpcCallObserverInterceptor<O> {
                     observation,
                 }))),
                 Err(e) => {
-                    observation.end(RpcCallOutcome::Failed(e.clone()));
+                    observation.end(RpcCallOutcome::from_error(&e));
                     Err(e)
                 }
             }

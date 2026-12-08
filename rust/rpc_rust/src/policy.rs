@@ -312,7 +312,7 @@ impl RpcSecurityPolicy {
         }
         Some(out)
     }
-    pub(crate) fn validate(&self) -> Result<(), Status> {
+    pub fn validate(&self) -> Result<(), Status> {
         let max = tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize);
         if self.max_active_streams == 0
             || self.max_active_streams > max

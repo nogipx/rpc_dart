@@ -20,6 +20,7 @@ pub(crate) struct Packet {
     end: bool,
     credit: usize,
     budget: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    events: OwnedSemaphorePermit,
 }
 impl Packet {
     pub fn new(
@@ -29,6 +30,7 @@ impl Packet {
         metadata: Option<Metadata>,
         end: bool,
         budget: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+        events: OwnedSemaphorePermit,
     ) -> Self {
         Self {
             connection: Arc::downgrade(conn),
@@ -38,6 +40,7 @@ impl Packet {
             metadata,
             end,
             budget: Some(budget),
+            events,
         }
     }
 }
@@ -46,7 +49,12 @@ impl Drop for Packet {
         if self.credit > 0
             && let Some(conn) = self.connection.upgrade()
         {
-            conn.consumed(self.id, self.credit, self.end);
+            conn.consumed(
+                self.id,
+                self.credit,
+                self.end,
+                Some(self.events.semaphore()),
+            );
         }
     }
 }
@@ -70,6 +78,7 @@ impl Call {
         let guard = Arc::new(CallGuard {
             connection: connection.clone(),
             id,
+            closed: closed.clone(),
         });
         let request_encoding = metadata.get("grpc-encoding").map(str::to_owned);
         let (send_encoding, receive_encoding) = if connection.role.owns(id) {
@@ -113,9 +122,11 @@ impl Call {
     }
     /// End both halves immediately and signal the peer.
     pub fn cancel(&self) {
-        self.sender
-            .connection
-            .terminate(self.sender.id, Status::new(1, "Call cancelled"));
+        self.sender.connection.terminate(
+            self.sender.id,
+            &self.sender.closed,
+            Status::new(1, "Call cancelled"),
+        );
     }
     /// Wait for cancellation, deadline, disconnection, or final status even after a request half-close.
     pub async fn closed(&self) -> Status {
@@ -130,11 +141,12 @@ impl Call {
 struct CallGuard {
     connection: Arc<Connection>,
     id: u32,
+    closed: watch::Receiver<Option<Status>>,
 }
 impl Drop for CallGuard {
     fn drop(&mut self) {
         self.connection
-            .terminate(self.id, Status::new(1, "Call dropped"));
+            .terminate(self.id, &self.closed, Status::new(1, "Call dropped"));
     }
 }
 
@@ -149,6 +161,9 @@ pub struct MessageSender {
     _guard: Arc<CallGuard>,
 }
 impl MessageSender {
+    pub(crate) fn bind(&self) {
+        self.connection.bind(self.id, &self.closed);
+    }
     fn live(&self) -> Result<(), Status> {
         if self.ended {
             return Err(Status::new(9, "Send half already closed"));
@@ -215,7 +230,7 @@ impl MessageSender {
             return Err(Status::new(9, "A responder finishes with trailers"));
         }
         self.connection
-            .emit(Frame::data(self.id, Bytes::new(), true))
+            .emit_live(Frame::data(self.id, Bytes::new(), true), &self.closed)
             .await?;
         self.ended = true;
         Ok(())
@@ -239,12 +254,10 @@ impl MessageSender {
             headers.push("grpc-encoding", name);
         }
         self.connection
-            .emit(Frame::meta_with_policy(
-                self.id,
-                &headers,
-                false,
-                &self.connection.policy,
-            )?)
+            .emit_live(
+                Frame::meta_with_policy(self.id, &headers, false, &self.connection.policy)?,
+                &self.closed,
+            )
             .await?;
         self.headers_sent = true;
         Ok(())
@@ -262,7 +275,8 @@ impl MessageSender {
         if self.connection.role.owns(self.id) {
             return Err(Status::new(9, "Only a responder sends trailers"));
         }
-        let mut meta = status.trailers_with_limit(self.connection.policy.max_header_value_bytes);
+        let limit = self.connection.policy.max_header_value_bytes;
+        let mut meta = status.trailers_with_limits(limit, limit);
         trailers.headers.retain(|(k, _)| {
             !matches!(
                 k.as_str(),
@@ -270,25 +284,17 @@ impl MessageSender {
             )
         });
         meta.headers.extend(trailers.headers);
-        let frame = Frame::meta_with_policy(self.id, &meta, true, &self.connection.policy)
-            .or_else(|_| {
-                Frame::meta(
-                    self.id,
-                    &self
-                        .connection
-                        .policy
-                        .status_only(&meta)
-                        .unwrap_or_else(|| Status::new(status.code, "").trailers()),
-                    true,
-                )
-            })?;
+        let frame = self.connection.trailer_frame(self.id, &meta)?;
         let permit = self
             .connection
             .output
             .reserve()
             .await
             .map_err(|_| Status::closed())?;
-        if !self.connection.end(self.id, status.clone()) {
+        if !self
+            .connection
+            .end(self.id, status.clone(), Some(&self.closed))
+        {
             return Err(Status::closed());
         }
         permit.send(frame);
@@ -354,7 +360,11 @@ impl MessageReceiver {
             }
             if self.ended {
                 if !self.buffer.is_empty() {
-                    return Err(Status::invalid("Stream ended within a gRPC message"));
+                    return Err(if self._guard.connection.role.owns(self._guard.id) {
+                        crate::response_ended_mid_message()
+                    } else {
+                        crate::request_ended_mid_message()
+                    });
                 }
                 if let Some(error) = self.closed.borrow().as_ref().filter(|s| s.code != 0) {
                     return Err(error.clone());

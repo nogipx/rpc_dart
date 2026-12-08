@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 // SPDX-License-Identifier: MIT
 use crate::{
-    Bidirectional, Bytes, Call, ClientStreaming, Endpoint, Metadata, RpcCallDirection, RpcCallInfo,
+    Bidirectional, Call, ClientStreaming, Endpoint, Metadata, RpcCallDirection, RpcCallInfo,
     RpcCodec, RpcContext, RpcInterceptorFuture, RpcInterceptors, RpcMethod, RpcMethodType,
-    RpcPayload, RpcStream, ServerStreaming, Status, Unary,
-    contract::{decode, decoded, incoming_messages},
+    RpcPayload, RpcStream, RpcValue, ServerStreaming, Status, Unary,
+    contract::{decoded, incoming_messages},
 };
 use futures_util::{FutureExt, Stream, StreamExt, stream::FuturesUnordered};
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, RwLock},
+};
 
 type Handler = Arc<dyn Fn(RpcPayload, RpcContext, usize) -> RpcInterceptorFuture + Send + Sync>;
 #[derive(Clone)]
@@ -17,19 +21,15 @@ struct Method {
 }
 #[derive(Default)]
 pub struct RpcResponderContract {
-    methods: HashMap<&'static str, Method>,
+    methods: HashMap<String, Method>,
 }
 impl RpcResponderContract {
     pub fn new() -> Self {
         Self::default()
     }
-    fn register(
-        &mut self,
-        path: &'static str,
-        kind: RpcMethodType,
-        invoke: Handler,
-    ) -> Result<(), Status> {
-        let std::collections::hash_map::Entry::Vacant(slot) = self.methods.entry(path) else {
+    fn register(&mut self, path: &str, kind: RpcMethodType, invoke: Handler) -> Result<(), Status> {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.methods.entry(path.to_owned())
+        else {
             return Err(Status::new(6, format!("Duplicate RPC method {path}")));
         };
         slot.insert(Method { kind, invoke });
@@ -37,7 +37,7 @@ impl RpcResponderContract {
     }
     pub fn add_unary_method<Q: Send + 'static, R: Send + 'static, F, Fut>(
         &mut self,
-        m: RpcMethod<Q, R, Unary>,
+        m: RpcMethod<Q, R, Unary, impl AsRef<str> + Send + Sync>,
         handler: F,
     ) -> Result<(), Status>
     where
@@ -46,14 +46,15 @@ impl RpcResponderContract {
     {
         let handler = Arc::new(handler);
         self.register(
-            m.path,
+            m.path.as_ref(),
             RpcMethodType::Unary,
             Arc::new(move |input, ctx, limit| {
                 let handler = handler.clone();
                 async move {
-                    let q = decode(m.request, &input.into_one().await?, limit)?;
+                    let direct = ctx.direct;
+                    let q = input.into_one().await?.into_typed(m.request, limit)?;
                     let r = handler(q, ctx).await?;
-                    Ok(RpcPayload::One((m.response.encode)(&r)?.into()))
+                    Ok(RpcPayload::One(RpcValue::reply(r, m.response, direct)?))
                 }
                 .boxed()
             }),
@@ -61,7 +62,7 @@ impl RpcResponderContract {
     }
     pub fn add_client_stream_method<Q: Send + 'static, R: Send + 'static, F, Fut>(
         &mut self,
-        m: RpcMethod<Q, R, ClientStreaming>,
+        m: RpcMethod<Q, R, ClientStreaming, impl AsRef<str> + Send + Sync>,
         handler: F,
     ) -> Result<(), Status>
     where
@@ -69,18 +70,25 @@ impl RpcResponderContract {
         Fut: Future<Output = Result<R, Status>> + Send + 'static,
     {
         self.register(
-            m.path,
+            m.path.as_ref(),
             RpcMethodType::ClientStreaming,
             Arc::new(move |input, ctx, limit| {
+                let direct = ctx.direct;
                 let result = handler(decoded(input.into_stream(), m.request, limit), ctx);
-                async move { Ok(RpcPayload::One((m.response.encode)(&result.await?)?.into())) }
-                    .boxed()
+                async move {
+                    Ok(RpcPayload::One(RpcValue::reply(
+                        result.await?,
+                        m.response,
+                        direct,
+                    )?))
+                }
+                .boxed()
             }),
         )
     }
     pub fn add_server_stream_method<Q: Send + 'static, R: Send + 'static, F, S>(
         &mut self,
-        m: RpcMethod<Q, R, ServerStreaming>,
+        m: RpcMethod<Q, R, ServerStreaming, impl AsRef<str> + Send + Sync>,
         handler: F,
     ) -> Result<(), Status>
     where
@@ -89,13 +97,14 @@ impl RpcResponderContract {
     {
         let handler = Arc::new(handler);
         self.register(
-            m.path,
+            m.path.as_ref(),
             RpcMethodType::ServerStreaming,
             Arc::new(move |input, ctx, limit| {
                 let handler = handler.clone();
                 async move {
-                    let q = decode(m.request, &input.into_one().await?, limit)?;
-                    Ok(encode_stream(handler(q, ctx), m.response))
+                    let direct = ctx.direct;
+                    let q = input.into_one().await?.into_typed(m.request, limit)?;
+                    Ok(encode_stream(handler(q, ctx), m.response, direct))
                 }
                 .boxed()
             }),
@@ -103,7 +112,7 @@ impl RpcResponderContract {
     }
     pub fn add_bidirectional_method<Q: Send + 'static, R: Send + 'static, F, S>(
         &mut self,
-        m: RpcMethod<Q, R, Bidirectional>,
+        m: RpcMethod<Q, R, Bidirectional, impl AsRef<str> + Send + Sync>,
         handler: F,
     ) -> Result<(), Status>
     where
@@ -111,27 +120,55 @@ impl RpcResponderContract {
         S: Stream<Item = Result<R, Status>> + Send + 'static,
     {
         self.register(
-            m.path,
+            m.path.as_ref(),
             RpcMethodType::Bidirectional,
             Arc::new(move |input, ctx, limit| {
+                let direct = ctx.direct;
                 let stream = handler(decoded(input.into_stream(), m.request, limit), ctx);
-                async move { Ok(encode_stream(stream, m.response)) }.boxed()
+                async move { Ok(encode_stream(stream, m.response, direct)) }.boxed()
             }),
         )
     }
 }
-fn encode_stream<R: 'static>(
+fn encode_stream<R: Send + 'static>(
     s: impl Stream<Item = Result<R, Status>> + Send + 'static,
     codec: RpcCodec<R>,
+    direct: bool,
 ) -> RpcPayload {
-    RpcPayload::Stream(Box::pin(
-        s.map(move |r| (codec.encode)(&r?).map(Bytes::from)),
-    ))
+    RpcPayload::Stream(Box::pin(s.map(move |r| RpcValue::reply(r?, codec, direct))))
+}
+/// A live registry. Replacing a service affects calls admitted after the change.
+#[derive(Clone, Default)]
+pub struct RpcServiceRegistry(Arc<RwLock<HashMap<String, Method>>>);
+impl RpcServiceRegistry {
+    pub fn register(&self, contract: RpcResponderContract) -> Result<(), Status> {
+        let mut methods = self.0.write().unwrap();
+        if let Some(path) = contract.methods.keys().find(|k| methods.contains_key(*k)) {
+            return Err(Status::new(6, format!("Duplicate RPC method {path}")));
+        }
+        methods.extend(contract.methods);
+        Ok(())
+    }
+    pub fn unregister(&self, service: &str) {
+        self.0.write().unwrap().retain(|p, _| {
+            p.trim_start_matches('/')
+                .split_once('/')
+                .is_none_or(|(s, _)| s != service)
+        });
+    }
+    fn get(&self, path: &str) -> Option<Method> {
+        self.0.read().unwrap().get(path).cloned()
+    }
+    pub fn method_paths(&self) -> Vec<String> {
+        let mut paths: Vec<_> = self.0.read().unwrap().keys().cloned().collect();
+        paths.sort();
+        paths
+    }
 }
 #[derive(Default)]
 pub struct RpcResponderEndpoint {
     drain: crate::RpcDrainHandle,
-    methods: HashMap<&'static str, Method>,
+    methods: RpcServiceRegistry,
     interceptors: RpcInterceptors,
 }
 impl RpcResponderEndpoint {
@@ -144,31 +181,88 @@ impl RpcResponderEndpoint {
     pub fn drain_handle(&self) -> crate::RpcDrainHandle {
         self.drain.clone()
     }
+    pub fn registry(&self) -> RpcServiceRegistry {
+        self.methods.clone()
+    }
+    pub(crate) async fn dispatch(
+        &self,
+        info: RpcCallInfo,
+        input: RpcPayload,
+        limit: usize,
+    ) -> Result<RpcPayload, Status> {
+        let method = self
+            .methods
+            .get(info.path.as_str())
+            .ok_or_else(|| Status::new(12, "Unknown RPC method"))?;
+        if info.method_type != method.kind {
+            return Err(Status::new(3, "Call shape differs from contract"));
+        }
+        let handler = method.invoke;
+        self.interceptors
+            .run(
+                info,
+                input,
+                Arc::new(move |info, requests| handler(requests, info.context, limit)),
+            )
+            .await
+    }
     pub fn register_service_contract(
         &mut self,
         contract: RpcResponderContract,
     ) -> Result<(), Status> {
-        if let Some(path) = contract
-            .methods
-            .keys()
-            .find(|k| self.methods.contains_key(**k))
-        {
-            return Err(Status::new(6, format!("Duplicate RPC method {path}")));
-        }
-        self.methods.extend(contract.methods);
-        Ok(())
+        self.methods.register(contract)
     }
     pub fn unregister_service_contract(&mut self, service: &str) {
-        self.methods.retain(|p, _| {
-            p.trim_start_matches('/')
-                .split_once('/')
-                .is_none_or(|(s, _)| s != service)
-        });
+        self.methods.unregister(service);
     }
-    pub fn method_paths(&self) -> impl Iterator<Item = &&'static str> {
-        self.methods.keys()
+    pub fn method_paths(&self) -> impl Iterator<Item = String> {
+        self.methods.method_paths().into_iter()
+    }
+    pub fn metrics(&self, caller: &crate::RpcCallerEndpoint) -> crate::RpcPeerEndpointMetrics {
+        let mut metrics = caller.metrics();
+        metrics.role = crate::RpcEndpointMetricsRole::Peer;
+        let paths = self.methods.method_paths();
+        let services: std::collections::BTreeSet<_> = paths
+            .iter()
+            .filter_map(|path| {
+                path.strip_prefix('/')?
+                    .split_once('/')
+                    .map(|(s, _)| s.to_owned())
+            })
+            .collect();
+        metrics.registered_methods = paths.len();
+        metrics.registered_contracts = services.len();
+        metrics.contract_keys = services.into_iter().collect();
+        metrics.is_draining = self.drain.is_draining();
+        metrics.active_responders = self.drain.active_count();
+        metrics.interceptor_count += self.interceptors.len();
+        metrics
+    }
+    pub fn responder_metrics(
+        &self,
+        caller: &crate::RpcCallerEndpoint,
+    ) -> crate::RpcResponderEndpointMetrics {
+        let mut metrics = self.metrics(caller);
+        metrics.role = crate::RpcEndpointMetricsRole::Responder;
+        metrics.interceptor_count = self.interceptors.len();
+        metrics
     }
     pub async fn serve(&self, endpoint: &mut Endpoint) -> Result<(), Status> {
+        struct Listening(crate::Client);
+        impl Drop for Listening {
+            fn drop(&mut self) {
+                self.0
+                    .0
+                    .listening
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _listening = Listening(endpoint.client());
+        endpoint
+            .client
+            .0
+            .listening
+            .store(true, std::sync::atomic::Ordering::Release);
         let mut running = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -197,17 +291,19 @@ impl RpcResponderEndpoint {
     }
     async fn handle(
         &self,
-        method: &Method,
+        method: Method,
         call: Call,
         limit: usize,
         _active: crate::scope::Active,
         log: crate::LogScope,
     ) {
         let mut ctx = RpcContext::incoming(&call);
+        call.sender.bind();
         ctx.log = log
             .child(call.metadata.path.as_deref().unwrap_or("unknown"))
             .with_context(ctx.trace_id.clone(), Some(ctx.request_id.clone()));
-        let scope = crate::RpcCallScope::new(std::time::Duration::from_secs(5), ctx.log.clone());
+        let scope =
+            crate::RpcCallScope::from_context(&ctx, crate::RpcCallScope::DEFAULT_DISPOSER_TIMEOUT);
         let _cleanup = crate::scope::Cleanup(scope.clone());
         ctx.call_scope = Some(scope.clone());
         let info = RpcCallInfo {
@@ -222,7 +318,7 @@ impl RpcResponderEndpoint {
         if sender.headers(initial).await.is_err() {
             return;
         }
-        let handler = method.invoke.clone();
+        let handler = method.invoke;
         let dispatch = async {
             let input = RpcPayload::Stream(incoming_messages(call.receiver));
             let input = if method.kind.streams_requests() {
@@ -233,10 +329,10 @@ impl RpcResponderEndpoint {
             let next =
                 Arc::new(move |info: RpcCallInfo, requests| handler(requests, info.context, limit));
             match self.interceptors.run(info, input, next).await? {
-                RpcPayload::One(bytes) => sender.send(&bytes).await?,
+                RpcPayload::One(bytes) => sender.send(&bytes.into_bytes()?).await?,
                 RpcPayload::Stream(mut response) => {
                     while let Some(bytes) = response.next().await {
-                        sender.send(&bytes?).await?;
+                        sender.send(&bytes?.into_bytes()?).await?;
                     }
                 }
             }

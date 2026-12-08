@@ -7,6 +7,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+native-io = ["dep:tokio-native-tls", "tokio/net"]
+
 [dependencies]
 base64 = "0.22"
 flate2 = "1"
@@ -17,9 +20,12 @@ serde_json = "1"
 web-time = "1"
 bytes.workspace = true
 ciborium.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 serde.workspace = true
 tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio-native-tls = { version = "0.3", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures.workspace = true

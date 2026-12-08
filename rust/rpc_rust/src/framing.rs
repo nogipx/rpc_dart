@@ -4,13 +4,21 @@ use crate::{Bytes, Metadata, RpcGrpcCompression, RpcSecurityPolicy, Status, wire
 use bytes::{BufMut, BytesMut};
 
 pub struct RpcMessageFrame;
+pub struct RpcConstants;
+impl RpcConstants {
+    pub const MESSAGE_PREFIX_SIZE: usize = 5;
+    pub const COMPRESSION_FLAG_INDEX: usize = 0;
+    pub const MESSAGE_LENGTH_INDEX: usize = 1;
+    pub const NO_COMPRESSION: u8 = 0;
+    pub const COMPRESSED: u8 = 1;
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RpcMessageHeader {
     pub is_compressed: bool,
     pub message_length: usize,
 }
 impl RpcMessageFrame {
-    pub const PREFIX_SIZE: usize = 5;
+    pub const PREFIX_SIZE: usize = RpcConstants::MESSAGE_PREFIX_SIZE;
     pub fn encode(bytes: &[u8], compressed: bool) -> Result<Bytes, Status> {
         let length =
             u32::try_from(bytes.len()).map_err(|_| Status::limit("RPC message too large"))?;
