@@ -50,24 +50,30 @@ void main() {
 
   test('no WASM compilation in the sandbox: cannot run', () {
     expect(
-      _info({'wasmCompilationSupported': false, 'namedDataSupported': true})
-          .canRunDartWasm,
+      _info({
+        'wasmCompilationSupported': false,
+        'namedDataSupported': true,
+      }).canRunDartWasm,
       isFalse,
     );
   });
 
   test('no named data in the sandbox: cannot run', () {
     expect(
-      _info({'wasmCompilationSupported': true, 'namedDataSupported': false})
-          .canRunDartWasm,
+      _info({
+        'wasmCompilationSupported': true,
+        'namedDataSupported': false,
+      }).canRunDartWasm,
       isFalse,
     );
   });
 
   test('GUARD: both supported (Android) can run', () {
     expect(
-      _info({'wasmCompilationSupported': true, 'namedDataSupported': true})
-          .canRunDartWasm,
+      _info({
+        'wasmCompilationSupported': true,
+        'namedDataSupported': true,
+      }).canRunDartWasm,
       isTrue,
     );
   });
