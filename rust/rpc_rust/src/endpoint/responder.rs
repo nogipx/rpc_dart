@@ -7,7 +7,7 @@ use crate::{
     rpc::streams::incoming_messages,
 };
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-use std::sync::Arc;
+use std::{mem::DropGuard, sync::Arc, sync::atomic::Ordering};
 
 #[derive(Default)]
 pub struct RpcResponderEndpoint {
@@ -82,21 +82,11 @@ impl RpcResponderEndpoint {
         metrics
     }
     pub async fn serve(&self, endpoint: &mut Endpoint) -> Result<(), Status> {
-        struct Listening(crate::Client);
-        impl Drop for Listening {
-            fn drop(&mut self) {
-                self.0
-                    .0
-                    .listening
-                    .store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let _listening = Listening(endpoint.client());
-        endpoint
-            .client
-            .0
-            .listening
-            .store(true, std::sync::atomic::Ordering::Release);
+        let client = endpoint.client();
+        let listening = DropGuard::new(&client.0.listening, |flag| {
+            flag.store(false, Ordering::Release)
+        });
+        listening.store(true, Ordering::Release);
         let mut running = FuturesUnordered::new();
         loop {
             let mut call = tokio::select! {

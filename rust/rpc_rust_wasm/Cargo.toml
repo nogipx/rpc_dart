@@ -5,6 +5,7 @@ name = "rpc_rust_wasm"
 description = "Host and WebAssembly guest byte bridges for rpc_rust"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]

@@ -55,16 +55,15 @@ A Widlet guest needs only `rpc_rust` and `rpc_rust_wasm` for RPC. Both enable `l
 
 A guest crate uses `crate-type = ["cdylib"]` and exports a synchronous `#[wasm_bindgen] pub fn start_rpc()`. Install the receive callback in that function. Then start the async endpoint with `Role::Server`. Widlet opens the channel as its client. After the handshake, the guest can initiate calls through `endpoint.caller()` and serve incoming ones on the same connection. The [example guest](rpc_rust_wasm/examples/widlet_guest.rs) calls the host's built-in `widlet.vsync.v1/ticks` service.
 
-Run these commands from the repository root. The CLI version must match the `wasm-bindgen` version in [Cargo.lock](Cargo.lock).
+Run these commands from `rust/` so rustup selects the [project toolchain](rust-toolchain.toml), which includes the WebAssembly target. The CLI version must match the `wasm-bindgen` version in [Cargo.lock](Cargo.lock).
 
 ```sh
-rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
-cargo build --locked --manifest-path rust/Cargo.toml -p rpc_rust_wasm \
+cargo build --locked -p rpc_rust_wasm \
   --example widlet_guest --release --target wasm32-unknown-unknown --no-default-features
-python3 rust/rpc_rust_wasm/tool/widlet_bundle.py \
-  rust/target/wasm32-unknown-unknown/release/examples/widlet_guest.wasm \
-  --out rust/target/widlet
+python3 rpc_rust_wasm/tool/widlet_bundle.py \
+  target/wasm32-unknown-unknown/release/examples/widlet_guest.wasm \
+  --out target/widlet
 ```
 
 Pass the generated `guest.wasm` and `guest.mjs` to Widlet as `WidletWasmBundle.fromBytes(wasmBytes: ..., mjsCode: ..., metadata: ...)`. The loader starts the guest via `compile`, `instantiate`, and `invokeMain`. The two JS callbacks exchange binary channel frames. The [Flutter integration test](rpc_rust_wasm/examples/widlet_mobile_test.dart.in) shows the bundle construction and the host call. To run it in a Widlet Flutter host app, copy it into `integration_test/` as a Dart file, declare both generated files under `assets/`, and use `fvm flutter test -d <device> integration_test/widlet_mobile_test.dart`.
@@ -75,7 +74,7 @@ The example demonstrates transport and host RPC. A renderable Widlet module also
 
 ## Verification
 
-Run the Rust checks from `rust/`. Rustup reads the workspace toolchain file and supplies rustfmt, Clippy and the WebAssembly target. Use `cargo fmt --all` to apply the shared formatting rules.
+The crates require Rust 1.100 or newer. Run the Rust checks from `rust/` to use the stable toolchain with rustfmt, Clippy and the WebAssembly target. Use `cargo fmt --all` to apply the shared formatting rules.
 
 ```sh
 cargo fmt --all --check
@@ -93,15 +92,15 @@ The native WebSocket transport enables `native-tls` by default for `wss://`. A p
 Run the Dart interoperability tests from the repository root.
 
 ```sh
-cargo build --locked --manifest-path rust/Cargo.toml -p rpc_rust_websocket --example conformance_peer
+(cd rust && cargo build --locked -p rpc_rust_websocket --example conformance_peer)
 fvm dart test rust/interop/interop_test.dart
 ```
 
 The WebSocket WASM test uses Node's WebSocket API to call a Dart server. Run it from the repository root with Node 22 or later.
 
 ```sh
-cargo build --locked --manifest-path rust/Cargo.toml -p rpc_rust_websocket \
-  --example websocket_guest --release --target wasm32-unknown-unknown
+(cd rust && cargo build --locked -p rpc_rust_websocket \
+  --example websocket_guest --release --target wasm32-unknown-unknown)
 wasm-bindgen rust/target/wasm32-unknown-unknown/release/examples/websocket_guest.wasm \
   --target nodejs --out-dir rust/target/websocket-guest
 fvm dart test rust/interop/websocket_wasm_test.dart

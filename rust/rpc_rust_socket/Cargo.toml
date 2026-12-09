@@ -5,6 +5,7 @@ name = "rpc_rust_socket"
 description = "Native TCP and TLS socket adapters for rpc_rust"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]

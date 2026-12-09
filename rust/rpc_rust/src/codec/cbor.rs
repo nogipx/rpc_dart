@@ -3,6 +3,7 @@
 //! The string-keyed CBOR dialect used by Dart's RpcCodec and generated contracts.
 use crate::Status;
 use std::collections::BTreeMap;
+use std::mem::DropGuard;
 
 pub type Document = BTreeMap<String, Value>;
 const MAX_INTEGER: u64 = (1 << 53) - 1;
@@ -104,13 +105,9 @@ pub fn decode(bytes: &[u8]) -> Result<Document, Status> {
 pub const DEFAULT_MAX_ITEMS: usize = 1024 * 1024;
 thread_local! { static ITEM_LIMIT: std::cell::Cell<usize> = const {std::cell::Cell::new(DEFAULT_MAX_ITEMS)}; }
 pub(crate) fn with_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
-    struct Reset(usize);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ITEM_LIMIT.set(self.0);
-        }
-    }
-    let _reset = Reset(ITEM_LIMIT.replace(limit));
+    let _reset = DropGuard::new(ITEM_LIMIT.replace(limit), |previous| {
+        ITEM_LIMIT.set(previous)
+    });
     f()
 }
 /// Decode using a caller-supplied maximum count of containers, keys, and values.
@@ -284,5 +281,24 @@ impl<'a> Reader<'a> {
             },
             _ => unreachable!(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode, with_limit};
+
+    #[test]
+    fn nested_decode_restores_the_item_limit_after_return_and_unwind() {
+        let empty_map = [0xa0];
+        with_limit(0, || {
+            assert!(with_limit(1, || decode(&empty_map)).is_ok());
+            assert_eq!(decode(&empty_map).unwrap_err().code, 8);
+
+            let result = std::panic::catch_unwind(|| with_limit(1, || panic!("decoder panicked")));
+            assert!(result.is_err());
+            assert_eq!(decode(&empty_map).unwrap_err().code, 8);
+        });
+        assert!(decode(&empty_map).is_ok());
     }
 }

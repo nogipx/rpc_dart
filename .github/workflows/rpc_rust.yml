@@ -21,6 +21,8 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@v4
+      - name: Update stable Rust
+        run: rustup update stable --no-self-update
       - name: Format
         run: cargo fmt --all --check
       - name: Lint native crates, examples and tests

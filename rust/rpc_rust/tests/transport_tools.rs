@@ -285,6 +285,18 @@ async fn registration_reserves_the_service_name_and_rolls_back_the_whole_contrac
 }
 
 #[tokio::test]
+async fn cancelling_serve_clears_the_listening_flag() {
+    let (_client, mut peer) = Endpoint::pair(Default::default()).await.unwrap();
+    let server = RpcResponderEndpoint::new();
+    let caller = peer.caller();
+    let mut serving = Box::pin(server.serve(&mut peer));
+    assert!(futures_util::poll!(&mut serving).is_pending());
+    assert!(server.metrics(&caller).is_listening);
+    drop(serving);
+    assert!(!server.metrics(&caller).is_listening);
+}
+
+#[tokio::test]
 async fn dynamic_service_names_reach_registered_contract_and_metrics() {
     let name = "app.v1.Notes".to_owned();
     let (client, mut peer) = Endpoint::pair(Default::default()).await.unwrap();

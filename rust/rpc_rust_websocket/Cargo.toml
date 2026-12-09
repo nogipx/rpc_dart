@@ -5,6 +5,7 @@ name = "rpc_rust_websocket"
 description = "WebSocket transport for rpc_rust and rpc_dart peers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
