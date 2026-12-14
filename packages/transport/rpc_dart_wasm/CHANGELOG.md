@@ -4,6 +4,30 @@ SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 SPDX-License-Identifier: MIT
 -->
 
+## 0.4.0
+
+### Breaking changes
+
+- Flutter hosts now require Flutter 3.50 or newer. The package's Dart SDK
+  lower bound is 3.13. The Android plugin moved from
+  `com.nogipx.rpc_dart_wasm` to `dev.nogipx.rpc_dart_wasm`. Update any
+  direct native imports. The Dart transport API is unchanged.
+
+### Changed
+
+- Use Pigeon Native Interop (preview) for host calls and callbacks through
+  JNI on Android and FFI on iOS and macOS.
+- Android exchanges binary buffers over a sandbox MessagePort when available.
+  Delivery acknowledgements bound outstanding sends. Older WebViews keep
+  the script evaluation path automatically. Check
+  `details['messagePortsSupported']` on the support probe to see which path
+  the plugin uses.
+- Batch queued Android callbacks while preserving per-guest order. A failed
+  delivery closes the bridge and releases waiting senders.
+- Build the example WASM guest with Dart 3.13.1 (FVM Flutter 3.47.1) so
+  WebView 134 and iOS 18.6 can validate it. See the README before compiling
+  guests for older engines.
+
 ## 0.3.0
 
 ### Added
