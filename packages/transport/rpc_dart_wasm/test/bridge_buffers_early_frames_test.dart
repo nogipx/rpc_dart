@@ -80,42 +80,38 @@ Future<int> _bytesInFlight(IRpcTransport sender, IRpcTransport receiver) async {
 }
 
 void main() {
-  test(
-    'the connection window survives a bridge built before its transport',
-    () async {
-      // Build the client first, then the server, exactly as a host comes up
-      // before the guest runtime. The client's advertisement goes out here.
-      final pair = FakeWasmBridge.pair();
-      final client = RpcWasmTransport.fromBridge(
-        bridge: pair.client,
-        isClient: true,
-        policy: _policy,
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      final server = RpcWasmTransport.fromBridge(
-        bridge: pair.server,
-        isClient: false,
-        policy: _policy,
-      );
-      addTearDown(() async {
-        await client.close();
-        await server.close();
-      });
+  test('the connection window survives a bridge built before its transport', () async {
+    // Build the client first, then the server, exactly as a host comes up
+    // before the guest runtime. The client's advertisement goes out here.
+    final pair = FakeWasmBridge.pair();
+    final client = RpcWasmTransport.fromBridge(
+      bridge: pair.client,
+      isClient: true,
+      policy: _policy,
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    final server = RpcWasmTransport.fromBridge(
+      bridge: pair.server,
+      isClient: false,
+      policy: _policy,
+    );
+    addTearDown(() async {
+      await client.close();
+      await server.close();
+    });
 
-      // The SERVER sends: its credit is what the client advertised.
-      final pushed = await _bytesInFlight(server, client);
+    // The SERVER sends: its credit is what the client advertised.
+    final pushed = await _bytesInFlight(server, client);
 
-      expect(
-        pushed,
-        lessThanOrEqualTo(_connWindow + _streamWindow),
-        reason:
-            '${pushed ~/ 1024} KiB went in flight against a '
-            '${_connWindow ~/ 1024} KiB connection window: the advertisement was '
-            'dropped because the bridge was not buffering yet',
-      );
-    },
-    timeout: const Timeout(Duration(minutes: 2)),
-  );
+    expect(
+      pushed,
+      lessThanOrEqualTo(_connWindow + _streamWindow),
+      reason:
+          '${pushed ~/ 1024} KiB went in flight against a '
+          '${_connWindow ~/ 1024} KiB connection window: the advertisement was '
+          'dropped because the bridge was not buffering yet',
+    );
+  }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('GUARD: the core channel pair bounds it the same way', () async {
     // Load-bearing: without this, the assertion above would also pass on a

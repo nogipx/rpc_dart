@@ -2,25 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// Both plugins encode text as UTF-8 and nothing else:
-//
-//   ios/Classes/RpcDartWasmPlugin.swift:581,629  reason/log.data(using: .utf8)
-//   android/.../RpcDartWasmPlugin.kt:425,493     reason/log.toByteArray(UTF_8)
-//
-// The bridge decoded both channels with String.fromCharCodes, a byte-per-
-// character reinterpretation rather than a decoder. For ASCII the two agree
-// byte for byte, which is why every existing test passed -- and why the helper
-// they all share builds its payload with `text.codeUnits`.
-//
-// Measured, characters sent against characters arrived:
-//
-//   ascii (control)  22 ch / 22 B   ->  22 ch   I:hello from the guest
-//   cyrillic         17 ch / 30 B   ->  30 ch   I:Ð¿ÑÐ¸Ð²ÐµÑ ...
-//   emoji             9 ch / 11 B   ->  11 ch   I:done ð
-//   accents          19 ch / 22 B   ->  22 ch   I:fÃ¼r spÃ¤ter, naÃ¯ve
-//
-// The arrived count equals the BYTE count in every broken arm: the signature of
-// one character per byte.
+// Native console and death callbacks carry UTF-8 bytes.
 
 import 'dart:convert';
 
@@ -29,7 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rpc_dart/rpc_dart.dart' show RpcStatusException;
 import 'package:rpc_dart_wasm/rpc_dart_wasm.dart';
 
-const _channel = MethodChannel('rpc_dart_wasm');
+import 'fake_wasm_host.dart';
 
 /// The id the bridge asked for; the mock grants it, as native does.
 var _runtimeId = '';
@@ -37,12 +19,10 @@ var _runtimeId = '';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late TestDefaultBinaryMessenger messenger;
+  late FakeWasmHost host;
 
   setUp(() {
-    messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(_channel, (call) async {
+    host = FakeWasmHost((call) async {
       if (call.method == 'loadRuntime') {
         _runtimeId = (call.arguments as Map)['runtimeId'] as String;
         return <Object?, Object?>{'runtimeId': _runtimeId};
@@ -51,18 +31,15 @@ void main() {
     });
   });
 
-  tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
-
   Future<RpcFlutterWasmBridge> load() =>
       RpcFlutterWasmBridge.load(wasmBytes: Uint8List(0), mjsCode: '');
 
   /// Sends [text] exactly as the plugins do: UTF-8, no other encoding.
   Future<void> pushAsNativeDoes(String channel, String text) async {
     final bytes = Uint8List.fromList(utf8.encode(text));
-    await messenger.handlePlatformMessage(
-      'rpc_dart_wasm/$_runtimeId/$channel',
-      ByteData.view(bytes.buffer),
-      (_) {},
+    await (channel == 'console' ? host.events.console : host.events.died)(
+      _runtimeId,
+      bytes,
     );
   }
 
@@ -119,10 +96,7 @@ void main() {
     expect(lines, ['I:hello from the guest', 'W:careful']);
   });
 
-  // GUARD: a truncated multi-byte sequence must not throw. Both call sites are
-  // diagnostics -- the console handler runs inside a platform message handler
-  // and _reasonOf inside the death report -- so a strict decoder would turn a
-  // cut-off log line into a crash, or lose the death notice entirely.
+  // Decoding diagnostics must survive a truncated multi-byte sequence.
   test('GUARD: malformed bytes are substituted, not thrown', () async {
     final bridge = await load();
     addTearDown(bridge.close);
@@ -132,11 +106,7 @@ void main() {
 
     // 'I:' then the first two bytes of a three-byte sequence, cut short.
     final truncated = Uint8List.fromList([0x49, 0x3A, 0xD0, 0xBF, 0xE3, 0x81]);
-    await messenger.handlePlatformMessage(
-      'rpc_dart_wasm/$_runtimeId/console',
-      ByteData.view(truncated.buffer),
-      (_) {},
-    );
+    await host.events.console(_runtimeId, truncated);
     await Future<void>.delayed(const Duration(milliseconds: 20));
 
     expect(lines, hasLength(1));

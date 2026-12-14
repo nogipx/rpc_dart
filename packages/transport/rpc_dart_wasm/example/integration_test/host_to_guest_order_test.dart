@@ -2,21 +2,8 @@
 //
 // SPDX-License-Identifier: MIT
 
-// `guest_to_host_order_test.dart` asks whether frames the GUEST produces arrive
-// in order. This is the other direction, which nothing asked.
-//
-// It matters on Android because the host->guest forward has TWO paths with
-// different latencies. At or above `NAMED_DATA_THRESHOLD` (64 KiB) the bytes go
-// through `provideNamedData` and an async JS IIFE that AWAITS
-// `consumeNamedDataAsArrayBuffer`; below it they go through a synchronous
-// `_rpcWasmReceiveBytesB64`. So a small frame submitted after a large one can
-// reach the guest first — and the guest's channel reassembles a byte STREAM, so
-// a frame delivered out of order is not a reordered message, it is a 9-byte
-// header read from the middle of somebody else's payload.
-//
-// iOS has the same two-path shape (a URL-scheme fetch per frame) and is
-// included for the same reason the guest->host test is platform-agnostic: the
-// witness should fail wherever the ordering stops holding.
+// A batch can include many small frames while a large frame travels alone.
+// Both must reach the guest in submission order, even during a burst.
 @TestOn('vm')
 library;
 
@@ -33,11 +20,7 @@ const _codec = RpcCodec(RpcString.fromJson);
 
 /// Counts how many host->guest forwards are in flight AT ONCE.
 ///
-/// Without this the test cannot tell "the ordering holds" from "the two forward
-/// paths never overlapped", and those are opposite conclusions. Nothing in the
-/// library serialises here — neither `RpcFrameMultiplexedChannel.send` nor
-/// `RpcFlutterWasmBridge.send` holds a lock — so the number is the bench's own
-/// precondition, not a property of the code under test.
+/// The counter measures overlapping Dart sends before native batching.
 final class _CountingBridge extends RpcWasmBridge {
   _CountingBridge(this._inner);
 
@@ -71,8 +54,7 @@ final class _CountingBridge extends RpcWasmBridge {
   }
 }
 
-/// Comfortably over the 64 KiB threshold, so the framed message takes the
-/// named-data path with no argument about the prefix.
+/// Larger than the host's 64 KiB batch limit.
 const _bigBytes = 192 * 1024;
 
 /// Enough small frames to interleave with a large one's await.
@@ -114,11 +96,7 @@ void main() {
         )
         .then((r) => r.value);
 
-    // The large requests and the small ones are issued in ONE turn, so the
-    // plugin sees them concurrently — which is the only way the two forward
-    // paths can overlap. SEVERAL large ones, and the whole burst repeated:
-    // one large frame among fifty is a single chance per run, and a race that
-    // needs a particular interleaving is not refuted by one chance.
+    // Issue several bursts with overlapping large and small requests.
     final big = 'B' * _bigBytes;
     final clock = Stopwatch()..start();
     late List<String> results;

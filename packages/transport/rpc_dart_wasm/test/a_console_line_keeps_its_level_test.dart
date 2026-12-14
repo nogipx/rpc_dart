@@ -14,7 +14,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rpc_dart_wasm/rpc_dart_wasm.dart';
 
-const _channel = MethodChannel('rpc_dart_wasm');
+import 'fake_wasm_host.dart';
 
 /// The id the bridge asked for; the mock grants it, as native does.
 var _runtimeId = '';
@@ -22,12 +22,10 @@ var _runtimeId = '';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late TestDefaultBinaryMessenger messenger;
+  late FakeWasmHost host;
 
   setUp(() {
-    messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(_channel, (call) async {
+    host = FakeWasmHost((call) async {
       if (call.method == 'loadRuntime') {
         _runtimeId = (call.arguments as Map)['runtimeId'] as String;
         return <Object?, Object?>{'runtimeId': _runtimeId};
@@ -35,8 +33,6 @@ void main() {
       return null;
     });
   });
-
-  tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
 
   Future<List<String>> linesFor(String text) async {
     final bridge = await RpcFlutterWasmBridge.load(
@@ -48,11 +44,7 @@ void main() {
     final sub = bridge.console.listen(lines.add);
     addTearDown(sub.cancel);
     final bytes = Uint8List.fromList(utf8.encode(text));
-    await messenger.handlePlatformMessage(
-      'rpc_dart_wasm/$_runtimeId/console',
-      ByteData.view(bytes.buffer),
-      (_) {},
-    );
+    await host.events.console(_runtimeId, bytes);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     return lines;
   }

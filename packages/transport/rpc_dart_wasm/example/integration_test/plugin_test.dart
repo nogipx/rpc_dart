@@ -2,13 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-// The only tests that run the plugin's NATIVE code.
-//
-// `melos run test:wasm` drives the Dart bridge against a mocked
-// BinaryMessenger, so it proves how Dart REACTS to a platform message and
-// nothing about whether native ever sends one. `melos run analyze:native`
-// proves both native files compile. Neither executes a line of Swift or
-// Kotlin. These do, on a simulator or emulator.
+// Run the native Pigeon registrars and the guest runtime together.
 
 import 'dart:async';
 import 'dart:io' show Platform;
@@ -47,13 +41,31 @@ Future<RpcFlutterWasmBridge> _boot({String invokeMainBody = ''}) =>
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('checkSupport round-trips through the platform channel', (
-    _,
-  ) async {
-    // A method channel answered by real Swift/Kotlin. A wrong channel name, a
-    // missing registration or a native throw all land here and nowhere else.
+  testWidgets('checkSupport round-trips through native interop', (_) async {
     final info = await RpcFlutterWasmBridge.checkSupport();
 
+    if (Platform.isAndroid) {
+      final ports = info.details['messagePortsSupported'];
+      expect(ports, isA<bool>());
+      if (info.details['wasmCompilationSupported'] == true &&
+          info.details['namedDataSupported'] == true &&
+          info.webAssemblyAvailable &&
+          info.wasmGcSupported) {
+        expect(info.canRunDartWasm, isTrue);
+        final bridge = await _boot(
+          invokeMainBody: '''
+            const port = typeof _rpcPort !== 'undefined' &&
+                typeof _rpcPort.postMessage === 'function';
+            _rpcWasmSendBytes(new Uint8Array([port ? 1 : 0]));
+          ''',
+        );
+        addTearDown(bridge.close);
+        expect(
+          await bridge.incoming.first.timeout(const Duration(seconds: 5)),
+          [ports == true ? 1 : 0],
+        );
+      }
+    }
     expect(
       info.jsEngineAvailable,
       isTrue,
@@ -67,6 +79,57 @@ void main() {
           'round-trip that returned the Dart-side default',
     );
   });
+
+  testWidgets('only the active slice crosses both native boundaries', (
+    _,
+  ) async {
+    final bridge = await _boot(
+      invokeMainBody: '''
+      globalThis.rpcWasmReceiveBytes = function(bytes) {
+        const storage = new Uint8Array(bytes.length + 2).fill(99);
+        storage.set(bytes, 1);
+        _rpcWasmSendBytes(storage.subarray(1, bytes.length + 1));
+      };
+    ''',
+    );
+    addTearDown(bridge.close);
+    final reply = bridge.incoming.first.timeout(const Duration(seconds: 5));
+    await bridge.send(
+      Uint8List.sublistView(Uint8List.fromList([98, 1, 2, 3, 98]), 1, 4),
+    );
+    expect(await reply, [1, 2, 3]);
+  });
+
+  testWidgets('a failed Android delivery releases pending sends', (_) async {
+    final bridge = await _boot(
+      invokeMainBody: '''
+        globalThis.rpcWasmReceiveBytes = function() {
+          throw new Error('port delivery failed');
+        };
+      ''',
+    );
+    addTearDown(bridge.close);
+    final failure = expectLater(
+      bridge.incoming,
+      emitsInOrder([
+        emitsError(
+          isA<RpcStatusException>().having(
+            (e) => e.message,
+            'message',
+            contains('port delivery failed'),
+          ),
+        ),
+        emitsDone,
+      ]),
+    );
+    final batch = Uint8List(1024 * 1024 + 1);
+    await bridge.send(batch);
+    await Future.wait([
+      bridge.send(batch),
+      failure,
+    ]).timeout(const Duration(seconds: 10));
+    expect(bridge.isDead, isTrue);
+  }, skip: !Platform.isAndroid);
 
   testWidgets('a guest boots at all', (_) async {
     // WITNESS. The page was loaded with `baseURL: nil`, i.e. an opaque origin,
@@ -84,7 +147,7 @@ void main() {
   });
 
   testWidgets(
-    'parallel guests keep separate channels and close independently',
+    'parallel guests keep separate byte streams and close independently',
     (_) async {
       Future<RpcFlutterWasmBridge> counter(int step) => _boot(
         invokeMainBody:
@@ -197,10 +260,7 @@ void main() {
     // _nativeSetTimeout, not the polyfill: the timer runners above already
     // catch, so a throw there would prove nothing about THIS path.
     //
-    // Android cannot reach this state and is not skipped out of convenience:
-    // it is a bare V8 isolate with no event loop, so every entry into guest
-    // code comes from the Kotlin driver through evaluateJavaScriptAsync and is
-    // caught there. There is no "outside any handler" to test.
+    // Android's sandbox has no browser window.onerror hook.
     final line = await consoleAfterBoot(
       '_nativeSetTimeout(function() { '
           'throw new Error("post-boot boom"); }, 200);',
@@ -301,25 +361,8 @@ void main() {
     expect('$error', isNot(contains('"error":null')));
   });
 
-  testWidgets('bytes survive the round trip, across the size threshold', (
-    _,
-  ) async {
-    // The plugin IS a byte pipe and no device test moved a byte through it
-    // until now. Two ceilings are crossed here:
-    //
-    //  * Android splits host->guest at NAMED_DATA_THRESHOLD = 65536 --
-    //    base64 below, provideNamedData above -- and neither branch had ever
-    //    run.
-    //  * 16 MiB is rpc_dart's own default maxMessageLengthBytes, so a guest
-    //    may legally send one. WITNESS: guest->host leaves as the return
-    //    value of evaluateJavaScriptAsync, capped at 20 MiB, and 16 MiB of
-    //    base64 is 22.4 MB -- so it killed the whole runtime:
-    //
-    //      before : RpcStatusException(14) ... died: AssetFileDescriptor
-    //               .getLength() should be <= 20971520
-    //      after  : ok
-    //
-    //    iOS never had it: its byte path is raw, with no base64 expansion.
+  testWidgets('bytes survive round trips up to 16 MiB', (_) async {
+    // Cross the batch boundary and include the default maximum RPC payload.
     final bridge = await RpcFlutterWasmBridge.load(
       wasmBytes: Uint8List.fromList([0, 1, 2, 3]),
       mjsCode: _echoGuest,
@@ -362,7 +405,7 @@ function compile(bytes) {
 ///
 /// It ACCUMULATES on purpose. The bridge is a byte STREAM, not a message
 /// boundary -- `RpcFrameMultiplexedChannel` above it reassembles frames across
-/// chunks, and Android now hands the outbox back in bounded slices. Completing
+/// chunks. Completing
 /// on the first event would measure the chunk size rather than the round trip.
 class _Inbox {
   _Inbox(Stream<Uint8List> source) {

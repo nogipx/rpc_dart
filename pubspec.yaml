@@ -291,7 +291,6 @@ melos:
         # then report on a guest nobody is shipping.
         packages/transport/rpc_dart_wasm/tool/build_guest.sh
         cd packages/transport/rpc_dart_wasm/example
-        fvm flutter pub get
         # RPC_WASM_DEVICE picks the target. Without it `flutter test` refuses
         # when a simulator AND an emulator are both up, which is the normal
         # state when checking both platforms -- and BOTH must be checked: the
@@ -442,11 +441,20 @@ melos:
       # `--recursive .` walks — tracked, plus new and not ignored. The pathspecs
       # drop the excluded paths, and then the files reuse skips ITSELF while
       # walking (the license store, per-package LICENSEs, existing sidecars),
-      # because naming a file explicitly bypasses that filter.
+      # because naming a file explicitly bypasses that filter. REUSE.toml
+      # also covers generated Pigeon bindings and Rust Markdown files.
       run: >
         git ls-files -z --cached --others --exclude-standard
         -- ':!:.claude/*' ':!:*/SKILL.md'
         ':!:packages/transport/rpc_dart_wasm/example/*'
+        ':!:packages/transport/rpc_dart_wasm/lib/src/wasm*.g*.dart'
+        ':!:packages/transport/rpc_dart_wasm/tool/pigeon/*'
+        ':!:packages/transport/rpc_dart_wasm/android/**/Wasm.g.kt'
+        ':!:packages/transport/rpc_dart_wasm/ios/Classes/Wasm.g.*'
+        ':!:packages/transport/rpc_dart_wasm/ios/Classes/rpc_dart_wasm.h'
+        ':!:packages/transport/rpc_dart_wasm/macos/**/Wasm.g.swift'
+        ':!:packages/transport/rpc_dart_wasm/macos/**/rpc_dart_wasm_objc_gen/*'
+        ':!:rust/*.md'
         ':!:docs/api/*'
         ':!:*/docs/*'
         ':!:*.txt'

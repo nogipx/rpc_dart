@@ -3,19 +3,9 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# Type-checks the plugin's NATIVE halves: iOS and macOS Swift, Android Kotlin.
-#
-# `flutter test` covers the Dart bridge and nothing else, so a change to
-# RpcDartWasmPlugin.swift or RpcDartWasmPlugin.kt ships unverified: this package
-# has no example app, and a plugin on its own is not buildable by
-# `flutter build`. That gap shipped a real defect -- iOS reported a dead runtime
-# through `finishBoot`, a no-op after boot -- which no Dart test could see.
-#
-# This compiles both files against the REAL frameworks (Flutter engine, WebKit,
-# androidx.javascriptengine) using toolchains already on a Flutter dev machine.
-# It is a type check, not a test: it proves the code compiles and that every
-# platform API it calls exists with the types it uses.
-#
+# Type-check the plugin and its generated Pigeon bindings against the
+# installed Flutter, Apple and Android SDKs. The device tests additionally
+# exercise registration, Objective-C trampolines and guest execution.
 # Exit codes: 0 all available checks passed, 1 a check failed, 2 nothing could
 # be checked at all (never silently "pass" by checking nothing).
 
@@ -25,7 +15,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG="$(dirname "$HERE")"
 SWIFT_SRC="$PKG/ios/Classes/RpcDartWasmPlugin.swift"
 MACOS_SRC="$PKG/macos/rpc_dart_wasm/Sources/rpc_dart_wasm/RpcDartWasmPlugin.swift"
-KOTLIN_SRC="$PKG/android/src/main/kotlin/com/nogipx/rpc_dart_wasm/RpcDartWasmPlugin.kt"
+KOTLIN_SRC="$PKG/android/src/main/kotlin/dev/nogipx/rpc_dart_wasm/RpcDartWasmPlugin.kt"
 WORK="${TMPDIR:-/tmp}/rpc_dart_wasm_check_native"
 mkdir -p "$WORK"
 
@@ -40,6 +30,10 @@ fail() { printf 'FAIL  %s\n' "$*"; failed=1; }
 # --- Flutter SDK root -------------------------------------------------------
 # `flutter` is a shell script inside <sdk>/bin; fvm installs a real SDK too.
 flutter_root() {
+  if [[ -d "$PKG/../../../.fvm/flutter_sdk" ]]; then
+    (cd "$PKG/../../../.fvm/flutter_sdk" && pwd -P)
+    return
+  fi
   local bin
   bin="$(command -v flutter || true)"
   if [[ -z "$bin" ]]; then
@@ -71,7 +65,7 @@ check_swift() {
 
   ran=1
   if xcrun --sdk iphonesimulator swiftc -typecheck \
-      -target arm64-apple-ios15.0-simulator -sdk "$sdk" -F "$fw" "$SWIFT_SRC"; then
+      -target arm64-apple-ios15.0-simulator -sdk "$sdk" -F "$fw" "$SWIFT_SRC" "$(dirname "$SWIFT_SRC")/Wasm.g.swift"; then
     pass "swift: RpcDartWasmPlugin.swift type-checks against Flutter + WebKit"
   else
     fail "swift: RpcDartWasmPlugin.swift does not type-check"
@@ -94,7 +88,7 @@ check_swift_macos() {
 
   ran=1
   if xcrun --sdk macosx swiftc -typecheck \
-      -target arm64-apple-macos10.15 -sdk "$sdk" -F "$fw" "$MACOS_SRC"; then
+      -target arm64-apple-macos10.15 -sdk "$sdk" -F "$fw" "$MACOS_SRC" "$(dirname "$MACOS_SRC")/Wasm.g.swift"; then
     pass "swift (macos): RpcDartWasmPlugin.swift type-checks against FlutterMacOS + JavaScriptCore"
   else
     fail "swift (macos): RpcDartWasmPlugin.swift does not type-check"
@@ -153,7 +147,7 @@ check_kotlin() {
   cor_guava="$(find_jar 'kotlinx-coroutines-guava-*.jar')"
   cor_core="$(find_jar 'kotlinx-coroutines-core-jvm-*.jar')"
   cor_android="$(find_jar 'kotlinx-coroutines-android-*.jar')"
-  jse_aar="$(find "$GRADLE_CACHE" -name 'javascriptengine-*.aar' -type f 2>/dev/null | head -1)"
+  jse_aar="$(find "$GRADLE_CACHE" -name 'javascriptengine-1.1.1.aar' -type f 2>/dev/null | head -1)"
   # androidx.core: javascriptengine's own API takes its `Consumer`.
   core_aar="$(find "$GRADLE_CACHE" -path '*androidx.core/core/*' -name 'core-*.aar' -type f 2>/dev/null | head -1)"
 
@@ -184,10 +178,10 @@ check_kotlin() {
     return
   fi
 
-  local cp="$android_jar:$embedding:$jse_dir/classes.jar:$core_dir/classes.jar:$guava:$cor_guava:$cor_core:$cor_android"
+  local cp="$(find_jar 'jspecify-*.jar'):$(find_jar 'annotation-jvm-*.jar'):$android_jar:$embedding:$jse_dir/classes.jar:$core_dir/classes.jar:$guava:$cor_guava:$cor_core:$cor_android"
 
   # Android Studio ships kotlinc without the executable bit.
-  local runner=(); [[ -x "$kotlinc" ]] || runner=(/bin/sh)
+  local runner=("$kotlinc"); [[ -x "$kotlinc" ]] || runner=(/bin/sh "$kotlinc")
 
   ran=1
   if [[ -z "${JAVA_HOME:-}" ]]; then
@@ -199,8 +193,8 @@ check_kotlin() {
     done
   fi
 
-  if "${runner[@]}" "$kotlinc" -classpath "$cp" -jvm-target 17 -nowarn \
-      -d "$WORK/kt-out" "$KOTLIN_SRC"; then
+  if "${runner[@]}" -classpath "$cp" -jvm-target 17 -nowarn \
+      -d "$WORK/kt-out" "$KOTLIN_SRC" "$(dirname "$KOTLIN_SRC")/Wasm.g.kt"; then
     pass "kotlin: RpcDartWasmPlugin.kt compiles against Flutter + javascriptengine"
   else
     fail "kotlin: RpcDartWasmPlugin.kt does not compile"

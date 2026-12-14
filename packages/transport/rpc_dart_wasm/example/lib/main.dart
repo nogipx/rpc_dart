@@ -66,6 +66,8 @@ class _AppState extends State<_App> {
                       // from 15.0: the deployment target is what LINKS, WasmGC
                       // is probed at runtime and is what dart2wasm needs.
                       Text('WasmGC:      ${info.wasmGcSupported}'),
+                      if (info.details['messagePortsSupported'] case bool ports)
+                        Text('Message ports: $ports'),
                       const SizedBox(height: 12),
                       Text('can run dart2wasm: ${info.canRunDartWasm}'),
                     ],

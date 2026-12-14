@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:rpc_dart/rpc_dart.dart' show RpcStatus, RpcStatusException;
 
 import 'rpc_wasm_bridge.dart';
+import 'wasm.g.dart';
 
 /// Platform support details for the Flutter WASM backend.
 final class RpcWasmSupportInfo {
@@ -29,10 +30,8 @@ final class RpcWasmSupportInfo {
   /// Whether the engine has the baseline features for [RpcFlutterWasmBridge.load].
   /// An individual bundle can require additional WebAssembly features.
   ///
-  /// Includes the two sandbox features the Android plugin requires and reports
-  /// in [details] -- WASM compilation and provide/consume array buffers --
-  /// because load refuses without either. iOS reports neither and needs
-  /// neither.
+  /// Android requires compilation and named buffers. Message ports are optional.
+  /// Apple runtimes do not expose Android feature flags.
   bool get canRunDartWasm =>
       jsEngineAvailable &&
       webAssemblyAvailable &&
@@ -70,20 +69,14 @@ final class RpcJsScript {
 /// Native code owns the JavaScript/WASM runtime. This class only exposes a
 /// byte pipe to [RpcWasmTransport].
 final class RpcFlutterWasmBridge extends RpcWasmBridge {
-  static const MethodChannel _channel = MethodChannel('rpc_dart_wasm');
-
   final String runtimeId;
-  final BinaryMessenger _messenger;
-  final String _incomingChannel;
-  final String _outgoingChannel;
-  final String _consoleChannel;
-  final String _diedChannel;
+  final WasmHost _host;
 
   /// SINGLE-SUBSCRIPTION on purpose: it BUFFERS until the transport binds.
   ///
   /// This was a broadcast controller, which DROPS whatever arrives before
-  /// someone listens — and there is always a window here, because the platform
-  /// message handler below is registered in this constructor while the
+  /// someone listens — and there is always a window here, because the runtime
+  /// event handler is registered in this constructor while the
   /// subscriber only appears later, when `RpcWasmTransport.fromBridge` builds
   /// the frame channel.
   ///
@@ -118,11 +111,7 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
   void _releaseNative() {
     if (_released) return;
     _released = true;
-    unawaited(
-      _channel
-          .invokeMethod<void>('closeRuntime', {'runtimeId': runtimeId})
-          .catchError((Object _) {}),
-    );
+    unawaited(_host.closeRuntime(runtimeId).catchError((Object _) {}));
   }
 
   final StreamController<String> _console = StreamController<String>.broadcast(
@@ -135,73 +124,33 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
 
   static final RegExp _levelPrefix = RegExp('^[IWED]:');
 
-  RpcFlutterWasmBridge._(this.runtimeId, this._messenger)
-    : _incomingChannel = 'rpc_dart_wasm/$runtimeId/incoming',
-      _outgoingChannel = 'rpc_dart_wasm/$runtimeId/outgoing',
-      _consoleChannel = 'rpc_dart_wasm/$runtimeId/console',
-      _diedChannel = 'rpc_dart_wasm/$runtimeId/died' {
-    // Native tells us the sandbox is gone. Without this the runtime's death is
-    // invisible to Dart: `incoming` only ended when the HOST closed it, so
-    // every in-flight call waited out a deadline that is optional on this
-    // transport.
-    _messenger.setMessageHandler(_diedChannel, (ByteData? message) async {
-      _reportDeath(_reasonOf(message));
-      return null;
-    });
-
-    // Console log channel from native.
-    final consoleChannel = _consoleChannel;
-    _messenger.setMessageHandler(consoleChannel, (ByteData? message) async {
-      if (message == null || _closed) return null;
-      final bytes = Uint8List.view(
-        message.buffer,
-        message.offsetInBytes,
-        message.lengthInBytes,
-      );
-      final text = _decodeNativeText(bytes);
-      // Only an entry's first line carries its level; the rest -- a stack
-      // trace -- inherit it, or a filter on `E:` keeps the message and drops
-      // the stack.
-      var level = 'I:';
-      for (final line in text.split('\n')) {
-        if (line.isEmpty || _console.isClosed) continue;
-        if (_levelPrefix.hasMatch(line)) {
-          level = line.substring(0, 2);
-          _console.add(line);
-        } else {
-          _console.add('$level$line');
-        }
-      }
-      return null;
-    });
-
-    _messenger.setMessageHandler(_incomingChannel, (ByteData? message) async {
-      if (message == null || _closed || _incoming.isClosed) return null;
-      assert(() {
-        debugPrint(
-          '[RpcFlutterWasmBridge] received ${message.lengthInBytes} bytes',
-        );
-        return true;
-      }());
-      _incoming.add(
-        Uint8List.view(
-          message.buffer,
-          message.offsetInBytes,
-          message.lengthInBytes,
-        ),
-      );
-      return null;
-    });
+  RpcFlutterWasmBridge._(this.runtimeId, this._host) {
+    _events.bridges[runtimeId] = this;
   }
 
-  static Future<Map<Object?, Object?>?>? _supportProbe;
+  void _logBytes(Uint8List bytes) {
+    final text = _decodeNativeText(bytes);
+    // Only an entry's first line carries its level; the rest -- a stack
+    // trace -- inherit it, or a filter on `E:` keeps the message and drops
+    // the stack.
+    var level = 'I:';
+    for (final line in text.split('\n')) {
+      if (line.isEmpty || _console.isClosed) continue;
+      if (_levelPrefix.hasMatch(line)) {
+        level = line.substring(0, 2);
+        _console.add(line);
+      } else {
+        _console.add('$level$line');
+      }
+    }
+  }
 
-  /// Checks native engine capabilities, sharing an in-flight probe across callers.
+  static Future<Map<String, Object?>>? _supportProbe;
+
   static Future<RpcWasmSupportInfo> checkSupport() async {
-    final result = await (_supportProbe ??= _channel
-        .invokeMethod<Map<Object?, Object?>>('checkSupport')
+    final map = await (_supportProbe ??= _nativeHost
+        .checkSupport()
         .whenComplete(() => _supportProbe = null));
-    final map = Map<String, Object?>.from(result ?? const {});
     return RpcWasmSupportInfo(
       jsEngineAvailable: map['jsEngineAvailable'] == true,
       webAssemblyAvailable: map['hasWebAssembly'] == true,
@@ -216,19 +165,14 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
   /// [jsBootPrefix] is evaluated before the glue code and can install extra
   /// host functions required by the runtime.
   ///
-  /// The bridge -- and its channel handlers -- exist BEFORE the runtime boots,
-  /// under an id chosen here: native pushes what the guest sends during its
-  /// `main` before `loadRuntime` returns, and Flutter holds one message per
-  /// channel that has no handler, so of three boot frames Dart got the last.
+  /// Register the runtime before boot so frames sent by main are buffered.
   static Future<RpcFlutterWasmBridge> load({
     required Uint8List wasmBytes,
     required String mjsCode,
     String jsBootPrefix = '',
-  }) => _load('loadRuntime', {
-    'wasm': wasmBytes,
-    'mjs': mjsCode,
-    'jsBootPrefix': jsBootPrefix,
-  });
+  }) => _load(
+    (host, id) => host.loadRuntime(id, wasmBytes, mjsCode, jsBootPrefix),
+  );
 
   /// Loads a Dart guest compiled to JavaScript (`dart compile js`), where the
   /// plugin runs one ([RpcWasmSupportInfo.canRunJsGuest]): macOS, in a
@@ -248,32 +192,24 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
     required String code,
     List<RpcJsScript> scripts = const [],
     String jsBootPrefix = '',
-  }) => _load('loadJsRuntime', {
-    'code': code,
-    'scripts': [for (final s in scripts) s.toMap()],
-    'jsBootPrefix': jsBootPrefix,
-  });
+  }) => _load(
+    (host, id) => host.loadJsRuntime(id, code, [
+      for (final script in scripts) script.toMap(),
+    ], jsBootPrefix),
+  );
 
   static Future<RpcFlutterWasmBridge> _load(
-    String method,
-    Map<String, Object?> args,
+    Future<Map<String, Object?>> Function(WasmHost, String) boot,
   ) async {
-    final bridge = RpcFlutterWasmBridge._(
-      _newRuntimeId(),
-      ServicesBinding.instance.defaultBinaryMessenger,
-    );
+    final bridge = RpcFlutterWasmBridge._(_newRuntimeId(), _nativeHost);
     final Map<String, Object?> map;
     try {
-      final result = await _channel.invokeMethod<Map<Object?, Object?>>(
-        method,
-        {...args, 'runtimeId': bridge.runtimeId},
-      );
-      map = (result ?? const <Object?, Object?>{}).cast<String, Object?>();
+      map = await boot(bridge._host, bridge.runtimeId);
     } on MissingPluginException {
       bridge._release();
       throw RpcStatusException(
         RpcStatus.unavailable,
-        'The native plugin on this platform does not answer $method',
+        'The native plugin on this platform cannot load the guest',
       );
     } catch (_) {
       bridge._release();
@@ -290,11 +226,7 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
     }
     if (runtimeId != bridge.runtimeId) {
       bridge._release();
-      unawaited(
-        _channel
-            .invokeMethod<void>('closeRuntime', {'runtimeId': runtimeId})
-            .catchError((Object _) {}),
-      );
+      unawaited(bridge._host.closeRuntime(runtimeId).catchError((Object _) {}));
       throw RpcStatusException(
         RpcStatus.unavailable,
         'The native plugin ignored the requested runtime id',
@@ -310,13 +242,18 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
     (_) => _ids.nextInt(256).toRadixString(16).padLeft(2, '0'),
   ).join();
 
+  void _detach() {
+    _events.bridges.remove(runtimeId);
+    _sendQueue.clear();
+    _sendRoom?.complete();
+    _sendRoom = null;
+  }
+
   /// Drops the handlers and controllers of a bridge whose runtime never came
   /// up; native has nothing to release.
   void _release() {
     _closed = true;
-    _messenger.setMessageHandler(_incomingChannel, null);
-    _messenger.setMessageHandler(_consoleChannel, null);
-    _messenger.setMessageHandler(_diedChannel, null);
+    _detach();
     if (!_incoming.isClosed) unawaited(_incoming.close());
     if (!_console.isClosed) unawaited(_console.close());
   }
@@ -330,31 +267,9 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
   /// Whether the runtime died on its own rather than being closed by the host.
   bool get isDead => _dead;
 
-  /// Decodes text both plugins encode as UTF-8 — `data(using: .utf8)` on iOS,
-  /// `toByteArray(Charsets.UTF_8)` on Android.
-  ///
-  /// `String.fromCharCodes` is a byte-per-character reinterpretation, so every
-  /// non-ASCII character arrived as one mojibake character per byte. It cannot
-  /// throw, which is why nothing noticed.
-  ///
-  /// `allowMalformed`, because both call sites are diagnostics: the console
-  /// handler runs inside a platform message handler and `_reasonOf` inside the
-  /// death report. A decoder that threw there would turn a truncated log line
-  /// into a crash, or lose the death notice that is the whole point of the
-  /// channel.
+  // Truncated native diagnostics must not hide a runtime death.
   static String _decodeNativeText(Uint8List bytes) =>
       utf8.decode(bytes, allowMalformed: true);
-
-  static String _reasonOf(ByteData? message) {
-    if (message == null || message.lengthInBytes == 0) return 'runtime died';
-    return _decodeNativeText(
-      Uint8List.view(
-        message.buffer,
-        message.offsetInBytes,
-        message.lengthInBytes,
-      ),
-    );
-  }
 
   /// Fails `incoming` so every in-flight call is answered.
   ///
@@ -364,9 +279,7 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
   void _reportDeath(String reason) {
     if (_dead || _closed) return;
     _dead = true;
-    _messenger.setMessageHandler(_incomingChannel, null);
-    _messenger.setMessageHandler(_consoleChannel, null);
-    _messenger.setMessageHandler(_diedChannel, null);
+    _detach();
     if (!_incoming.isClosed) {
       _incoming.addError(
         RpcStatusException(
@@ -396,7 +309,7 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
   /// The most a [send] queues before it waits for the native side.
   static const int _sendQueueLimit = 1024 * 1024;
 
-  /// The most one platform message carries, in frames and in bytes; a single
+  /// The most one native batch carries, in frames and in bytes; a single
   /// larger frame still goes alone. Frames because the guest decodes a chunk
   /// in one go, and a chunk of thousands outruns its consumer.
   static const int _sendBatchFrames = 64;
@@ -404,12 +317,8 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
 
   /// Queues [data] and returns once it is queued, unless the queue is full.
   ///
-  /// One platform message per frame, each awaited before the next, held the
-  /// guest to one frame per native round trip -- each a JavaScript evaluation
-  /// on Android: about 30 frames a second host-to-guest. The pump below sends
-  /// whatever has queued in one message instead. Safe because the bridge is a
-  /// byte stream that the guest reassembles. Flow control still bounds what is
-  /// in flight; the queue limit bounds memory if the peer does no flow control.
+  /// Keep one native send in flight. The receiver reassembles frames from
+  /// the byte stream, so queued frames can share one receipt.
   @override
   Future<void> send(Uint8List data) async {
     if (_closed || _dead) return;
@@ -455,12 +364,10 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
           _sendRoom = null;
           room.complete();
         }
-        final reply = _messenger.send(
-          _outgoingChannel,
-          ByteData.view(chunk.buffer, chunk.offsetInBytes, chunk.lengthInBytes),
-        );
-        if (reply != null) await reply;
+        await _host.sendBytes(runtimeId, chunk);
       }
+    } catch (error) {
+      _reportDeath('Native send failed: $error');
     } finally {
       _pumping = false;
       // A closed or dead bridge sends nothing more; release any waiter.
@@ -475,14 +382,7 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
     if (_closed) return;
     _closed = true;
 
-    // The constructor registers THREE message handlers and owns TWO
-    // controllers, so close() has to release all of them. A handler left
-    // registered is a closure holding this bridge, which pins it and its
-    // controllers for good; a controller left open never completes its stream,
-    // so anything awaiting `console` waits forever.
-    _messenger.setMessageHandler(_incomingChannel, null);
-    _messenger.setMessageHandler(_consoleChannel, null);
-    _messenger.setMessageHandler(_diedChannel, null);
+    _detach();
     // NOT awaited, now that `_incoming` is single-subscription: closing one
     // that was never listened to returns a future that does not complete until
     // someone listens, so awaiting it deadlocks close() for a bridge that was
@@ -493,9 +393,61 @@ final class RpcFlutterWasmBridge extends RpcWasmBridge {
 
     if (!_released) {
       _released = true;
-      await _channel.invokeMethod<void>('closeRuntime', {
-        'runtimeId': runtimeId,
-      });
+      await _host.closeRuntime(runtimeId);
     }
+  }
+}
+
+final _events = _RuntimeEvents();
+WasmHost? _hostInstance;
+
+WasmHost get _nativeHost {
+  if (_hostInstance case final host?) return host;
+  try {
+    final host = WasmHost.createWithNativeInteropApi();
+    WasmEventsRegistrar().register(_events);
+    return _hostInstance = host;
+  } on ArgumentError catch (error) {
+    throw RpcStatusException(
+      RpcStatus.unavailable,
+      'Missing WASM plugin: $error',
+    );
+  } on UnsupportedError catch (error) {
+    throw RpcStatusException(
+      RpcStatus.unavailable,
+      'Unsupported WASM platform: $error',
+    );
+  }
+}
+
+@visibleForTesting
+WasmEvents installTestHost(WasmHost? host) {
+  _hostInstance = host;
+  return _events;
+}
+
+@visibleForTesting
+bool hasRuntime(String id) => _events.bridges.containsKey(id);
+
+final class _RuntimeEvents implements WasmEvents {
+  final bridges = <String, RpcFlutterWasmBridge>{};
+
+  @override
+  Future<void> incoming(String runtimeId, Uint8List bytes) async {
+    bridges[runtimeId]?._incoming.add(bytes);
+  }
+
+  @override
+  Future<void> console(String runtimeId, Uint8List bytes) async {
+    bridges[runtimeId]?._logBytes(bytes);
+  }
+
+  @override
+  Future<void> died(String runtimeId, Uint8List bytes) async {
+    bridges[runtimeId]?._reportDeath(
+      bytes.isEmpty
+          ? 'runtime died'
+          : RpcFlutterWasmBridge._decodeNativeText(bytes),
+    );
   }
 }

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT
 
-package com.nogipx.rpc_dart_wasm_example
+package dev.nogipx.rpc_dart_wasm_example
 
 import io.flutter.embedding.android.FlutterActivity
 

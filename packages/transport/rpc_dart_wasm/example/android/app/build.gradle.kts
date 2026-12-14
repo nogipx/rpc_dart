@@ -9,7 +9,7 @@ plugins {
 }
 
 android {
-    namespace = "com.nogipx.rpc_dart_wasm_example"
+    namespace = "dev.nogipx.rpc_dart_wasm_example"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -19,7 +19,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.nogipx.rpc_dart_wasm_example"
+        applicationId = "dev.nogipx.rpc_dart_wasm_example"
         // Must match the plugin's floor, which is 26 because
         // androidx.javascriptengine needs it. Flutter's default is lower, and
         // the build fails outright rather than degrading -- the Android mirror

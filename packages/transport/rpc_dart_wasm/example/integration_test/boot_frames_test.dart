@@ -5,8 +5,7 @@
 // Bytes that cross the bridge while either side is still booting.
 //
 // Host side: native pushes what the guest sends during `invokeMain`, and that
-// runs BEFORE `loadRuntime` returns -- so before the Dart bridge has installed
-// its message handler. Flutter's channel buffers hold what arrives meanwhile.
+// can run before loadRuntime returns. Dart registers the receiver before boot.
 //
 // Guest side: a frame the host sends before the guest has installed
 // `rpcWasmReceiveBytes` reaches a guest with nowhere to put it.

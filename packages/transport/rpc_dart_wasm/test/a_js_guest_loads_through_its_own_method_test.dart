@@ -12,26 +12,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rpc_dart/rpc_dart.dart' show RpcStatus, RpcStatusException;
 import 'package:rpc_dart_wasm/rpc_dart_wasm.dart';
 
-const _channel = MethodChannel('rpc_dart_wasm');
+import 'fake_wasm_host.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late TestDefaultBinaryMessenger messenger;
   final calls = <MethodCall>[];
 
-  setUp(() {
-    calls.clear();
-    messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-  });
-
-  tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+  setUp(calls.clear);
 
   test(
     'the code, the scripts after it and the chosen id go to native',
     () async {
-      messenger.setMockMethodCallHandler(_channel, (call) async {
+      FakeWasmHost((call) async {
         calls.add(call);
         if (call.method == 'loadJsRuntime') {
           return <Object?, Object?>{
@@ -60,7 +53,7 @@ void main() {
   test(
     'a script that throws at boot fails the load with its message',
     () async {
-      messenger.setMockMethodCallHandler(_channel, (call) async {
+      FakeWasmHost((call) async {
         return <Object?, Object?>{
           'runtimeId': null,
           'error': 'main.js:3: ReferenceError: nope',
@@ -80,7 +73,7 @@ void main() {
   );
 
   test('a plugin that runs no JS guest: UNAVAILABLE', () async {
-    messenger.setMockMethodCallHandler(_channel, (call) async {
+    FakeWasmHost((call) async {
       throw MissingPluginException();
     });
     await expectLater(

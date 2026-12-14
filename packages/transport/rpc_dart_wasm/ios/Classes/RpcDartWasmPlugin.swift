@@ -5,9 +5,8 @@
 import Flutter
 import WebKit
 
-public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
-    private var channel: FlutterMethodChannel?
-    private var messenger: FlutterBinaryMessenger?
+public class RpcDartWasmPlugin: NSObject, FlutterPlugin, WasmHost {
+    private var registrar: FlutterPluginRegistrar!
     private var runtimes: [String: WasmRuntime] = [:]
     private let container = RuntimeContainer()
     /// One web view per probe in flight. A single slot let concurrent probes
@@ -16,44 +15,58 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
     private var checkSupportWebViews: [ObjectIdentifier: WKWebView] = [:]
 
     public static func register(with registrar: FlutterPluginRegistrar) {
-        let channel = FlutterMethodChannel(
-            name: "rpc_dart_wasm",
-            binaryMessenger: registrar.messenger()
-        )
         let instance = RpcDartWasmPlugin()
-        instance.channel = channel
-        instance.messenger = registrar.messenger()
+        instance.registrar = registrar
+        WasmHostSetup.register(api: instance, registrar: registrar)
         registrar.publish(instance)
-        registrar.addMethodCallDelegate(instance, channel: channel)
+    }
+
+    typealias Reply = (Result<[String: Any?], Error>) -> Void
+
+    func sendBytes(runtimeId: String, bytes: [UInt8], completion: @escaping (Result<Void, Error>) -> Void) {
+        DispatchQueue.main.async {
+            guard let runtime = self.runtimes[runtimeId] else {
+                completion(.success(()))
+                return
+            }
+            runtime.enqueueForJS(Data(bytes)) { completion(.success(())) }
+        }
+    }
+
+    func closeRuntime(runtimeId: String) {
+        if Thread.isMainThread {
+            runtimes.removeValue(forKey: runtimeId)?.close()
+        } else {
+            DispatchQueue.main.sync { self.runtimes.removeValue(forKey: runtimeId)?.close() }
+        }
     }
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+        WasmHostSetup.unregister(api: self, registrar: registrar)
         for id in Array(runtimes.keys) { closeRuntime(runtimeId: id) }
+        self.registrar = nil
     }
 
-    public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-        switch call.method {
-        case "checkSupport":
-            checkSupport(result: result)
-        case "loadRuntime":
-            let args = call.arguments as? [String: Any]
-            let wasmData = (args?["wasm"] as? FlutterStandardTypedData)?.data
-            let mjsCode = args?["mjs"] as? String
-            let prefix = args?["jsBootPrefix"] as? String ?? ""
-            let requestedId = args?["runtimeId"] as? String
-            loadRuntime(wasmBytes: wasmData, mjsCode: mjsCode, jsBootPrefix: prefix, requestedId: requestedId, result: result)
-        case "closeRuntime":
-            let args = call.arguments as? [String: Any]
-            closeRuntime(runtimeId: args?["runtimeId"] as? String ?? "")
-            result(nil)
-        default:
-            result(FlutterMethodNotImplemented)
+    func checkSupport(completion: @escaping Reply) {
+        DispatchQueue.main.async { self.checkSupport { completion(.success($0)) } }
+    }
+
+    func loadRuntime(runtimeId: String, wasm: [UInt8], mjs: String, jsBootPrefix: String,
+                     completion: @escaping Reply) {
+        DispatchQueue.main.async {
+            self.loadRuntime(wasmBytes: Data(wasm), mjsCode: mjs, jsBootPrefix: jsBootPrefix,
+                             requestedId: runtimeId) { completion(.success($0)) }
         }
+    }
+
+    func loadJsRuntime(runtimeId: String, code: String, scripts: [[String: String]],
+                       jsBootPrefix: String, completion: @escaping Reply) {
+        completion(.success(["error": "JS guests require macOS"]))
     }
 
     // MARK: - Check support
 
-    private func checkSupport(result: @escaping FlutterResult) {
+    private func checkSupport(result: @escaping ([String: Any?]) -> Void) {
         let webView = WKWebView(frame: .zero)
         let probeId = ObjectIdentifier(webView)
         checkSupportWebViews[probeId] = webView
@@ -96,17 +109,16 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
         mjsCode: String?,
         jsBootPrefix: String,
         requestedId: String?,
-        result: @escaping FlutterResult
+        result: @escaping ([String: Any?]) -> Void
     ) {
         guard let wasmBytes = wasmBytes, let mjsCode = mjsCode else {
             result(["error": "Missing wasm or mjs data"])
             return
         }
-        guard let messenger = self.messenger else {
-            result(["error": "No binary messenger"])
+        guard let registrar, let events = WasmEventsRegistrar.getInstance(registrar: registrar) else {
+            result(["error": "Missing Dart runtime event receiver"])
             return
         }
-
         // Checked BEFORE anything is allocated: the web view, its handlers and
         // the byte channel would all have to be torn down again, and the answer
         // does not depend on any of them.
@@ -124,22 +136,16 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
             return
         }
 
-        // Dart chooses the id so it can install its channel handlers BEFORE
-        // the guest boots: what the guest sends during invokeMain is pushed
-        // before this call returns, and Flutter buffers one message per
-        // channel with no handler -- so of three boot frames Dart got the last.
         let runtimeId = (requestedId?.isEmpty == false && runtimes[requestedId!] == nil)
             ? requestedId!
             : UUID().uuidString
         let runtime = WasmRuntime(
             runtimeId: runtimeId,
             container: container,
-            messenger: messenger,
-            rxChannel: runtimeRxChannel(runtimeId),
+            events: events,
             wasmBytes: wasmBytes
         )
         runtimes[runtimeId] = runtime
-        registerByteChannel(runtimeId: runtimeId)
 
         // Both are spliced into an inline <script>, which the HTML parser ends
         // at the first `</script` it meets, in a string or not. `<\/script` is
@@ -316,7 +322,6 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
 
         runtime.boot(html: bootHtml) { [weak self] bootResult in
             if let error = bootResult {
-                self?.messenger?.setMessageHandlerOnChannel(self?.runtimeTxChannel(runtimeId) ?? "", binaryMessageHandler: nil)
                 self?.runtimes.removeValue(forKey: runtimeId)?.close()
                 result(["runtimeId": nil, "error": error] as [String: Any?])
             } else {
@@ -324,35 +329,6 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
                 result(["runtimeId": runtimeId, "error": nil] as [String: Any?])
             }
         }
-    }
-
-    // MARK: - Close / byte channels
-
-    private func closeRuntime(runtimeId: String) {
-        messenger?.setMessageHandlerOnChannel(runtimeTxChannel(runtimeId), binaryMessageHandler: nil)
-        runtimes.removeValue(forKey: runtimeId)?.close()
-    }
-
-    private func registerByteChannel(runtimeId: String) {
-        messenger?.setMessageHandlerOnChannel(runtimeTxChannel(runtimeId), binaryMessageHandler: { [weak self] message, reply in
-            guard let self = self, let bytes = message else {
-                reply(nil)
-                return
-            }
-            self.receiveRuntimeBytes(runtimeId: runtimeId, bytes: bytes) {
-                reply(nil)
-            }
-        })
-    }
-
-    /// Queues [bytes] for the guest; [onRoom] answers the host's send, held
-    /// while the queue is over its limit so the host stops sending.
-    private func receiveRuntimeBytes(runtimeId: String, bytes: Data, onRoom: @escaping () -> Void) {
-        guard let runtime = runtimes[runtimeId] else {
-            onRoom()
-            return
-        }
-        runtime.enqueueForJS(bytes, onRoom: onRoom)
     }
 
     private func stripModuleSyntax(_ code: String) -> String {
@@ -391,13 +367,7 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
         return nil
     }
 
-    private func runtimeTxChannel(_ runtimeId: String) -> String {
-        return "rpc_dart_wasm/\(runtimeId)/outgoing"
-    }
 
-    private func runtimeRxChannel(_ runtimeId: String) -> String {
-        return "rpc_dart_wasm/\(runtimeId)/incoming"
-    }
 }
 
 // MARK: - SchemeHandler (zero-copy byte transport + WASM serving)
@@ -716,8 +686,19 @@ private final class WasmRuntime {
     let channelKey = UUID().uuidString.lowercased()
     var byteURL: String { "rpc-wasm://\(origin)/\(channelKey)" }
     private weak var container: RuntimeContainer?
-    private let messenger: FlutterBinaryMessenger
-    private let rxChannel: String
+    private let events: WasmEvents
+    private var delivery: Task<Void, Never>?
+
+    // Each callback suspends while Dart consumes the event. Chain them on
+    // the main queue to preserve byte order and deliver death last.
+    private func emit(_ send: @escaping (WasmEvents, String) async throws -> Void) {
+        let previous = delivery
+        delivery = Task { @MainActor [events, runtimeId] in
+            await previous?.value
+            do { try await send(events, runtimeId) }
+            catch { NSLog("[RpcDartWasm] Event delivery failed: %@", String(describing: error)) }
+        }
+    }
     let schemeHandler: SchemeHandler
     private var document: String?
     private var bootCompletion: ((String?) -> Void)?
@@ -727,16 +708,15 @@ private final class WasmRuntime {
 
     private static let bootTimeoutSeconds: TimeInterval = 30
 
-    init(runtimeId: String, container: RuntimeContainer, messenger: FlutterBinaryMessenger, rxChannel: String, wasmBytes: Data) {
+    init(runtimeId: String, container: RuntimeContainer, events: WasmEvents, wasmBytes: Data) {
         self.runtimeId = runtimeId
         self.container = container
-        self.messenger = messenger
-        self.rxChannel = rxChannel
+        self.events = events
         self.schemeHandler = SchemeHandler(wasmBytes: wasmBytes)
 
         schemeHandler.onSend = { [weak self] data in
             guard let self = self else { return }
-            self.messenger.send(onChannel: self.rxChannel, message: data)
+            self.emit { try await $0.incoming(runtimeId: $1, bytes: Array(data)) }
         }
 
     }
@@ -795,9 +775,7 @@ private final class WasmRuntime {
     private func reportDeath(_ reason: String) {
         if reportedDeath { return }
         reportedDeath = true
-        let channel = "rpc_dart_wasm/\(runtimeId)/died"
-        let data = reason.data(using: .utf8) ?? Data()
-        messenger.send(onChannel: channel, message: data)
+        emit { try await $0.died(runtimeId: $1, bytes: Array(reason.utf8)) }
     }
 
     func lost(_ reason: String) {
@@ -831,10 +809,7 @@ private final class WasmRuntime {
                 default: prefix = "I"
                 }
                 let log = "\(prefix):\(msg)"
-                let consoleChannel = "rpc_dart_wasm/\(runtimeId)/console"
-                if let data = log.data(using: .utf8) {
-                    messenger.send(onChannel: consoleChannel, message: data)
-                }
+                emit { try await $0.console(runtimeId: $1, bytes: Array(log.utf8)) }
             }
             return
         }

@@ -8,7 +8,8 @@ Pod::Spec.new do |s|
   s.source           = { :path => '.' }
   # The sources live where Swift Package Manager wants them; CocoaPods reads
   # the same files, so the two builds cannot drift.
-  s.source_files     = 'rpc_dart_wasm/Sources/rpc_dart_wasm/**/*.swift'
+  s.source_files     = 'rpc_dart_wasm/Sources/**/*.{swift,m,h}'
+  s.private_header_files = '**/rpc_dart_wasm.h'
   s.resource_bundles = {
     'rpc_dart_wasm_privacy' => ['rpc_dart_wasm/Sources/rpc_dart_wasm/PrivacyInfo.xcprivacy']
   }

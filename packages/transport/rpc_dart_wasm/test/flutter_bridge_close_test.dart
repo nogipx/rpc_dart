@@ -2,20 +2,6 @@
 //
 // SPDX-License-Identifier: MIT
 
-// RpcFlutterWasmBridge registers TWO message handlers in its constructor --
-// `incoming` and `console` -- but close() cleared only `incoming` and closed
-// only `_incoming`. Per load/close cycle that left:
-//
-//   * the console handler still registered on the BinaryMessenger. A registered
-//     handler is a closure holding the bridge, so the bridge and both its
-//     controllers could never be collected.
-//   * `_console` never closed, so anything awaiting that stream's completion
-//     waited forever -- console.drain() or asFuture() on it never finished.
-//
-// Nothing caught it because the suite's only bridge is FakeWasmBridge: the real
-// Flutter bridge had no test coverage of close() at all. These tests drive the
-// real one through a mocked MethodChannel.
-
 import 'dart:async';
 
 import 'package:flutter/services.dart';
@@ -23,7 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rpc_dart/rpc_dart.dart' show RpcStatus, RpcStatusException;
 import 'package:rpc_dart_wasm/rpc_dart_wasm.dart';
 
-const _channel = MethodChannel('rpc_dart_wasm');
+import 'fake_wasm_host.dart';
 
 /// The id the bridge asked for; the mock grants it, as native does.
 var _runtimeId = '';
@@ -31,14 +17,13 @@ var _runtimeId = '';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late TestDefaultBinaryMessenger messenger;
+  late FakeWasmHost host;
   final closeRuntimeCalls = <String>[];
 
   setUp(() {
     closeRuntimeCalls.clear();
-    messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(_channel, (call) async {
+
+    host = FakeWasmHost((call) async {
       switch (call.method) {
         case 'loadRuntime':
           _runtimeId = (call.arguments as Map)['runtimeId'] as String;
@@ -52,22 +37,100 @@ void main() {
     });
   });
 
-  tearDown(() {
-    messenger.setMockMethodCallHandler(_channel, null);
-  });
-
   Future<RpcFlutterWasmBridge> load() =>
       RpcFlutterWasmBridge.load(wasmBytes: Uint8List(0), mjsCode: '');
 
-  /// Pushes one line onto the bridge's console channel, as native would.
+  /// Delivers a console event from the registered runtime.
   Future<void> pushConsole(String text) async {
     final bytes = Uint8List.fromList(text.codeUnits);
-    await messenger.handlePlatformMessage(
-      'rpc_dart_wasm/$_runtimeId/console',
-      ByteData.view(bytes.buffer),
-      (_) {},
-    );
+    await host.events.console(_runtimeId, bytes);
   }
+
+  test('a stalled send bounds the queue and close releases waiters', () async {
+    final receipt = Completer<void>();
+    final sent = <Uint8List>[];
+    FakeWasmHost((call) async {
+      final args = call.arguments as Map;
+      if (call.method == 'loadRuntime') return {'runtimeId': args['runtimeId']};
+      if (call.method == 'sendBytes') {
+        sent.add(args['bytes'] as Uint8List);
+        await receipt.future;
+      }
+      return null;
+    });
+    final bridge = await load();
+    final data = Uint8List.fromList([9, 1, 2, 9]);
+    await bridge.send(Uint8List.sublistView(data, 1, 3));
+    var released = false;
+    final waiting = bridge
+        .send(Uint8List(1024 * 1024 + 1))
+        .then((_) => released = true);
+    await pumpEventQueue();
+    expect(released, isFalse);
+    expect(sent.single, [1, 2]);
+    await bridge.close();
+    await waiting.timeout(const Duration(seconds: 1));
+    receipt.complete();
+    await pumpEventQueue();
+    expect(sent, hasLength(1));
+  });
+
+  test(
+    'a failed native send reports death and unregisters the runtime',
+    () async {
+      FakeWasmHost((call) async {
+        final args = call.arguments as Map;
+        if (call.method == 'loadRuntime') {
+          return {'runtimeId': args['runtimeId']};
+        }
+        if (call.method == 'sendBytes') throw StateError('detached');
+        return null;
+      });
+      final bridge = await load();
+      final done = expectLater(
+        bridge.incoming,
+        emitsInOrder([
+          emitsError(
+            isA<RpcStatusException>().having(
+              (e) => e.message,
+              'message',
+              contains('detached'),
+            ),
+          ),
+          emitsDone,
+        ]),
+      );
+      await bridge.send(Uint8List(1));
+      await done;
+      expect(bridge.isDead, isTrue);
+      expect(hasRuntime(bridge.runtimeId), isFalse);
+      await bridge.close();
+    },
+  );
+
+  test('callbacks during boot route to the right runtime', () async {
+    late FakeWasmHost native;
+    var count = 0;
+    native = FakeWasmHost((call) async {
+      if (call.method != 'loadRuntime') return null;
+      final id = (call.arguments as Map)['runtimeId'] as String;
+      await native.events.incoming(id, Uint8List.fromList([++count]));
+      return {'runtimeId': id};
+    });
+    final first = await load();
+    final second = await load();
+    await first.close();
+    await native.events.incoming(first.runtimeId, Uint8List(1));
+    await native.events.incoming(second.runtimeId, Uint8List.fromList([3]));
+    await second.close();
+    expect(await first.incoming.toList(), [
+      [1],
+    ]);
+    expect(await second.incoming.toList(), [
+      [2],
+      [3],
+    ]);
+  });
 
   group('close()', () {
     // WITNESS: the console stream never completed.
@@ -86,42 +149,12 @@ void main() {
       );
     });
 
-    // WITNESS: the console handler stayed registered, holding the bridge.
-    //
-    // A stale handler is a pure retention bug -- it still guards on `_closed`,
-    // so it behaves inertly and cannot be caught by observing the bridge. The
-    // one black-box difference is who owns the channel afterwards: with no
-    // listener the engine BUFFERS the message and hands it to the next
-    // listener that registers; with the bridge's closure still installed the
-    // message is consumed there and dropped. So a fresh listener receiving the
-    // message is evidence that the closure holding the bridge is gone.
-    test('unregisters the console message handler', () async {
+    test('removes the runtime from the event receiver', () async {
       final bridge = await load();
+      expect(hasRuntime(_runtimeId), isTrue);
       await bridge.close();
-
-      final channel = 'rpc_dart_wasm/$_runtimeId/console';
-      final bytes = Uint8List.fromList('I:after-close'.codeUnits);
-      ServicesBinding.instance.channelBuffers.push(
-        channel,
-        ByteData.view(bytes.buffer),
-        (_) {},
-      );
-
-      final delivered = Completer<ByteData?>();
-      messenger.setMessageHandler(channel, (message) async {
-        if (!delivered.isCompleted) delivered.complete(message);
-        return null;
-      });
-      addTearDown(() => messenger.setMessageHandler(channel, null));
-
-      await expectLater(
-        delivered.future.timeout(const Duration(seconds: 2)),
-        completes,
-        reason:
-            'the bridge still owns the console channel after close(), so the '
-            'closure retaining it -- and both its controllers -- can never be '
-            'collected',
-      );
+      expect(hasRuntime(_runtimeId), isFalse);
+      await pushConsole('I:after-close');
     });
 
     test('still tells native to close the runtime', () async {
@@ -145,20 +178,10 @@ void main() {
   /// webViewWebContentProcessDidTerminate and Android's driver loop now do.
   Future<void> pushDeath(String reason) async {
     final bytes = Uint8List.fromList(reason.codeUnits);
-    await messenger.handlePlatformMessage(
-      'rpc_dart_wasm/$_runtimeId/died',
-      ByteData.view(bytes.buffer),
-      (_) {},
-    );
+    await host.events.died(_runtimeId, bytes);
   }
 
   group('runtime death', () {
-    // WITNESS: there was no death channel at all, so this message went to an
-    // unregistered handler and `incoming` stayed open forever. Nothing else
-    // bounds a call on this transport -- no keepalive, and grpc-timeout is
-    // optional -- so every in-flight call hung. Measured over the bridge pair:
-    // "HANGS, no answer in 5 s" against "RpcStatusException" when the host
-    // closed the bridge itself.
     test('fails incoming with UNAVAILABLE', () async {
       final bridge = await load();
       final error = Completer<Object>();
@@ -255,11 +278,7 @@ void main() {
       final sub = bridge.incoming.listen(seen.add);
 
       final payload = Uint8List.fromList([1, 2, 3]);
-      await messenger.handlePlatformMessage(
-        'rpc_dart_wasm/$_runtimeId/incoming',
-        ByteData.view(payload.buffer),
-        (_) {},
-      );
+      await host.events.incoming(_runtimeId, payload);
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
       expect(seen, hasLength(1));

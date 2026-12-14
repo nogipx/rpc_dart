@@ -5,4 +5,15 @@
 # rpc_dart_wasm is NOT a pub-workspace member, so it resolves standalone -- but
 # the include below is a RELATIVE path and needs no resolution at all, which is
 # exactly why the shared floor uses one.
+analyzer:
+  exclude:
+    # Pigeon emits unused codec helpers and duplicate diagnostic ignores.
+    # The integration targets compile the generated bindings on all three OSes.
+    - lib/src/wasm.native_interop.g.dart
+    - lib/src/wasm.g.ffi.dart
+    - lib/src/wasm.g.jni.dart
+    - build/**
+    - android/**
+    - ios/**
+    - macos/**
 include: ../../../analysis_options_base.yaml

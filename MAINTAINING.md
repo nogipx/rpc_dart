@@ -117,7 +117,10 @@ compiles a line of them, so a native change ships unverified unless you run:
 - **`melos run test:wasm:device`** — actually RUNS it, via
   `packages/transport/rpc_dart_wasm/example`, a host app whose only purpose is
   to give `flutter build` something to compile the plugin into. Boot a
-  simulator/emulator first. ~1 min, mostly the build; deliberately NOT part of
+  simulator/emulator first. Install the guest compiler with
+  `fvm install 3.47.1` once. Only the WASM guest uses this SDK so it runs
+  on WebView 134 and iOS 18.6. Test Android with and without sandbox
+  message ports. ~1 min, mostly the build; deliberately NOT part of
   the ordinary gate. **Run it on BOTH platforms** — the two boot scripts are
   separate strings in separate languages, so a fix to one is never a fix to
   the other, and some cases only exist on one (`Platform.isIOS` skips are

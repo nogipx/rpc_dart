@@ -19,10 +19,10 @@ EXTERNAL SOURCES:
     :path: ".symlinks/plugins/rpc_dart_wasm/ios"
 
 SPEC CHECKSUMS:
-  Flutter: cabc95a1d2626b1b06e7179b784ebcf0c0cde467
-  integration_test: 252f60fa39af5e17c3aa9899d35d908a0721b573
-  rpc_dart_wasm: 3dc48ca20fe46f2bed4106bee4a27f33346dc84b
+  Flutter: 71a624a5bc0c04062bf19101d501e466baf2fb47
+  integration_test: 4a889634ef21a45d28d50d622cf412dc6d9f586e
+  rpc_dart_wasm: 6a0602bcf9284f3160f348d1187535fcb2c6573e
 
 PODFILE CHECKSUM: d26c6144652a46dc6df965dbf0dc268625270718
 
-COCOAPODS: 1.16.2
+COCOAPODS: 1.17.0

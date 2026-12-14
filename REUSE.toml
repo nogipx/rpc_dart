@@ -75,6 +75,14 @@ SPDX-License-Identifier = "MIT"
 [[annotations]]
 path = [
   "packages/transport/rpc_dart_wasm/example/**",
+  # Pigeon, FFIgen and JNIgen overwrite these files on regeneration.
+  "packages/transport/rpc_dart_wasm/lib/src/wasm*.g*.dart",
+  "packages/transport/rpc_dart_wasm/tool/pigeon/*.dart",
+  "packages/transport/rpc_dart_wasm/android/**/Wasm.g.kt",
+  "packages/transport/rpc_dart_wasm/ios/Classes/Wasm.g.*",
+  "packages/transport/rpc_dart_wasm/ios/Classes/rpc_dart_wasm.h",
+  "packages/transport/rpc_dart_wasm/macos/**/Wasm.g.swift",
+  "packages/transport/rpc_dart_wasm/macos/**/rpc_dart_wasm_objc_gen/*",
   # The plugin's own privacy manifest, for the same reason as the icons: it is
   # COPIED into rpc_dart_wasm_privacy.bundle, so a sidecar beside it would ship
   # to users.

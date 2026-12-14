@@ -72,7 +72,7 @@ void main() {
 
   // WITNESS: each form the strip does not handle must name itself.
   for (final (label, mutate) in <(String, String Function(String))>[
-    ('export let', (s) => s.replaceFirst('export const ', 'export let ')),
+    ('export let', (s) => 'export let extra = 1;\n$s'),
     ('export default', (s) => '$s\nexport default compile;\n'),
     ('trailing export {}', (s) => '$s\nexport {compile, instantiate};\n'),
     ('a leading import', (s) => "import * as x from './y.mjs';\n$s"),

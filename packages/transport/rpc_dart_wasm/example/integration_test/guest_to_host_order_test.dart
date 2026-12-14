@@ -13,8 +13,8 @@
 // The two platforms guarantee it by different mechanisms, and only one of them
 // is written down:
 //
-//   Android  the guest pushes into `_rpcWasmOutbox`, a JS array, and the driver
-//            drains it in order. FIFO by construction.
+//   Android  port callbacks and outbox drains run on the main thread.
+//            Kotlin serializes callbacks per runtime before calling Dart.
 //   iOS      `_rpcWasmSendBytes` does an UNAWAITED `fetch` per frame, so N are
 //            in flight at once and the order the Swift scheme handler sees them
 //            is WebKit's dispatch order -- conventional, not contractual.

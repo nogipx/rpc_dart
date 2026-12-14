@@ -20,7 +20,18 @@ OUT="$EXAMPLE/assets"
 mkdir -p "$OUT"
 cd "$EXAMPLE"
 
-fvm dart compile wasm wasm_guest/main.dart -o "$OUT/guest.wasm"
+# Resolve dependencies with the host SDK. Only the guest compiler uses the
+# nested FVM pin (Dart 3.13.1). WebView 134 and iOS 18.6 reject the Wasm
+# exception instructions emitted by Dart 3.14.
+fvm flutter pub get
+(
+  # Pub omits dotfiles. Materialize the shipped pin outside the sources.
+  mkdir -p .dart_tool/guest_sdk
+  cp "$HERE/guest_sdk.json" .dart_tool/guest_sdk/.fvmrc
+  cd .dart_tool/guest_sdk
+  fvm dart compile wasm --packages="$EXAMPLE/.dart_tool/package_config.json" \
+    "$EXAMPLE/wasm_guest/main.dart" -o "$OUT/guest.wasm"
+)
 
 # dart2wasm also emits guest.mjs beside the output; both are loaded at runtime.
 ls -l "$OUT/guest.wasm" "$OUT/guest.mjs"

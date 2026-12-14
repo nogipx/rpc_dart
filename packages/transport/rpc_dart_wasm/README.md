@@ -72,8 +72,18 @@ final transport = RpcWasmTransport.fromBridge(
 Native backends:
 
 - Android: `androidx.javascriptengine.JavaScriptSandbox`, driven from a
-  coroutine loop; bytes cross as Binder calls. When the isolate lacks
-  `crypto.getRandomValues`, the bridge supplies bytes from Android's
+  coroutine timer loop. The plugin checks `JS_FEATURE_MESSAGE_PORTS` at
+  runtime. The result appears in `info.details['messagePortsSupported']`
+  after `await RpcFlutterWasmBridge.checkSupport()`. When available, each guest gets a binary
+  MessagePort carrying ArrayBuffers in both directions. The guest acknowledges
+  each host batch after delivery. Native sends pause at 64 outstanding batches
+  or 1 MiB until receipts free space.
+  On WebViews without ports the plugin automatically uses script evaluation.
+  Host batches below 64 KiB travel as Base64, larger batches use named data,
+  and the host drains Base64 replies in bounded chunks. Both paths use JNI
+  and require sandbox support for Wasm compilation and named data, plus
+  WasmGC for Dart guests. Named data supplies the module and entropy.
+  When the isolate lacks `crypto.getRandomValues`, the bridge supplies bytes from Android's
   `SecureRandom` for integer typed arrays, including Dart's `Random.secure()`.
   Each isolate starts with 128 KiB and refills between guest turns once
   64 KiB remains. Calls over 64 KiB raise `QuotaExceededError`. A guest
@@ -88,17 +98,23 @@ Native backends:
 **iOS is WKWebView, not JavaScriptCore.** JSC has no WebAssembly, so it cannot
 run a dart2wasm guest at all.
 
-The Flutter host keeps lifecycle calls on the `rpc_dart_wasm` method channel,
-but runtime byte traffic goes over raw binary messenger channels:
+The Flutter plugin requires Flutter 3.50 or newer. Pigeon 30 Native Interop
+(preview) connects Dart to Kotlin via JNI and to Swift via FFI. Lifecycle
+calls, bytes, console output and death notifications use these bindings.
+Each runtime registers for callbacks before boot. Dart batches up to 64 frames
+or 64 KiB per send, with larger frames sent alone. Android also batches queued
+guest data before calling Dart. Closing a runtime releases pending sends.
 
-- `rpc_dart_wasm/<runtimeId>/outgoing` for Dart to native
-- `rpc_dart_wasm/<runtimeId>/incoming` for native to Dart
+To regenerate after changing `pigeons/wasm.dart`, run `fvm flutter pub get`
+and `bash tool/generate_bridge.sh` here on macOS with Xcode, the Android SDK
+and a JDK configured. The script generates the Swift bridge once and copies
+the same Swift and Objective-C sources into the iOS plugin.
 
 The WASM JavaScript side should expose a byte receiver:
 
 ```js
 globalThis.rpcWasmReceiveBytes = function(bytes) {
-  // bytes is a Uint8Array containing one RpcChannelFrame.
+  // bytes is a Uint8Array containing part or all of one or more frames.
 };
 ```
 
@@ -180,43 +196,26 @@ copy bytes; backends may optimize byte transfer independently.
 
 ## What a call costs
 
-Every call crosses a process boundary and then waits for a driver tick, so the
-cost is dominated by round trips rather than by bytes. Measured, not estimated —
-`integration_test/frame_cost_test.dart` in `example/`, round-trip through a real
-dart2wasm guest, after a discarded warm-up call:
+Use `example/integration_test/frame_cost_test.dart` for Android and iOS, or
+`example/integration_test/js_guest_test.dart` for macOS. These measure complete
+unary RPC round trips after warm-up. Android still crosses the sandbox process
+boundary and iOS crosses the WebKit process boundary. macOS runs JavaScriptCore
+in process on a dedicated queue. Profile your guest on the target device.
 
-| shape           |    n | Android p50 | iOS p50 | Android p99 | iOS p99 |
-| --------------- | ---: | ----------- | ------- | ----------- | ------- |
-| empty unary     |  200 | 10.3 ms     | 3.0 ms  | 78.7 ms     | 12.7 ms |
-| 1 KiB response  |  200 | 8.8 ms      | 31.1 ms | 91.7 ms     | 617 ms  |
-| 64 KiB response |  100 | 12.0 ms     | 33.5 ms | 51.7 ms     | 183 ms  |
-| 1 MiB response  |   20 | 68.3 ms     | 81.2 ms | 132 ms      | 265 ms  |
+## Building a guest for older engines
 
-**Android 11 (API 30) emulator and iOS 18.6 simulator** — a floor rather than a
-prediction, since real hardware is faster and the tail especially so. Read the
-SHAPE, which the hardware does not change: the price is dominated by the
-boundary rather than the payload, and the p99 is several times the p50 because a
-call can miss a driver tick.
+The support probe checks baseline WasmGC support. A specific guest can
+require newer instructions. WebView 134 rejects the Dart 3.14 example module
+at `exn` and WebKit on iOS 18.6 rejects it at `throw_ref`. Both run the same
+guest compiled with Dart 3.13.1. Switching the byte transport cannot change
+the instructions in an existing module.
 
-The two platforms are not interchangeable. iOS answers an empty call in 3 ms
-against Android's 10 ms, and Android carries a 1 KiB payload in 8.8 ms against
-iOS's 31 ms — so the cheaper platform depends on whether your calls are chatty
-or bulky.
-
-On macOS a JS guest runs in the app's own process, so a call crosses no process
-boundary, only the platform channel and the context's queue
-(`integration_test/js_guest_test.dart`, the same guest compiled with
-`dart compile js`, a debug build on an Apple silicon Mac):
-
-| shape           |    n | macOS p50 | macOS p99 |
-| --------------- | ---: | --------- | --------- |
-| empty unary     |  200 | 1.7 ms    | 4.3 ms    |
-| 1 KiB response  |  200 | 1.4 ms    | 3.2 ms    |
-| 64 KiB response |  100 | 1.7 ms    | 3.1 ms    |
-| 1 MiB response  |   20 | 8.5 ms    | 12.3 ms   |
-
-Budget accordingly: this transport is for isolating untrusted or hot-swappable
-logic, not for chatty per-item calls. Batch where you can.
+For the example, install Flutter 3.47.1 with `fvm install 3.47.1` and run
+`tool/build_guest.sh` from the plugin directory. The FVM pin in
+`tool/guest_sdk.json` applies only to WASM compilation. The host resolves
+dependencies and builds the Flutter app with Flutter 3.50. For your own
+guests, compile with a compatible Dart SDK and ship the resulting `.wasm`
+and `.mjs` together. Test that pair on your oldest supported WebView.
 
 ### Guest timers are not throttled
 

@@ -13,17 +13,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:rpc_dart/rpc_dart.dart' show RpcStatus, RpcStatusException;
 import 'package:rpc_dart_wasm/rpc_dart_wasm.dart';
 
-const _channel = MethodChannel('rpc_dart_wasm');
+import 'fake_wasm_host.dart';
+
 const _foreignId = 'not-the-one-requested';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  late TestDefaultBinaryMessenger messenger;
   final closeRuntimeCalls = <String>[];
 
   void mockPlugin({required bool closeFails}) {
-    messenger.setMockMethodCallHandler(_channel, (call) async {
+    FakeWasmHost((call) async {
       switch (call.method) {
         case 'loadRuntime':
           return <Object?, Object?>{'runtimeId': _foreignId};
@@ -39,13 +39,7 @@ void main() {
     });
   }
 
-  setUp(() {
-    closeRuntimeCalls.clear();
-    messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-  });
-
-  tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+  setUp(closeRuntimeCalls.clear);
 
   Future<void> loadExpectingUnavailable() async {
     await expectLater(

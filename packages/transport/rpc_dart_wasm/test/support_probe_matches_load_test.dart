@@ -2,16 +2,14 @@
 //
 // SPDX-License-Identifier: MIT
 
-// `canRunDartWasm` says no wherever `load()` would refuse. The Android plugin's
-// loadRuntime refuses a sandbox without WASM compilation or without
-// provide/consume array buffers, and reports both in `checkSupport`; iOS
-// reports neither, and needs neither.
+// The Android probe and loader must agree on the required features.
 
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rpc_dart_wasm/rpc_dart_wasm.dart';
+
+import 'fake_wasm_host.dart';
 
 RpcWasmSupportInfo _info(Map<String, Object?> details) => RpcWasmSupportInfo(
   jsEngineAvailable: true,
@@ -25,17 +23,14 @@ void main() {
   test(
     'concurrent callers share one probe and a later call probes again',
     () async {
-      final channel = const MethodChannel('rpc_dart_wasm');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       final first = Completer<void>();
       var probes = 0;
-      messenger.setMockMethodCallHandler(channel, (_) async {
+      FakeWasmHost((_) async {
         probes++;
         await first.future;
         return {'jsEngineAvailable': true};
       });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
       final responses = Future.wait([
         RpcFlutterWasmBridge.checkSupport(),
         RpcFlutterWasmBridge.checkSupport(),
@@ -53,6 +48,7 @@ void main() {
       _info({
         'wasmCompilationSupported': false,
         'namedDataSupported': true,
+        'messagePortsSupported': true,
       }).canRunDartWasm,
       isFalse,
     );
@@ -60,19 +56,29 @@ void main() {
 
   test('no named data in the sandbox: cannot run', () {
     expect(
-      _info({
-        'wasmCompilationSupported': true,
-        'namedDataSupported': false,
-      }).canRunDartWasm,
+      _info({'wasmCompilationSupported': true, 'namedDataSupported': false})
+          .canRunDartWasm,
       isFalse,
     );
   });
 
-  test('GUARD: both supported (Android) can run', () {
+  test('Android without message ports uses the evaluation bridge', () {
     expect(
       _info({
         'wasmCompilationSupported': true,
         'namedDataSupported': true,
+        'messagePortsSupported': false,
+      }).canRunDartWasm,
+      isTrue,
+    );
+  });
+
+  test('GUARD: all features supported (Android) can run', () {
+    expect(
+      _info({
+        'wasmCompilationSupported': true,
+        'namedDataSupported': true,
+        'messagePortsSupported': true,
       }).canRunDartWasm,
       isTrue,
     );

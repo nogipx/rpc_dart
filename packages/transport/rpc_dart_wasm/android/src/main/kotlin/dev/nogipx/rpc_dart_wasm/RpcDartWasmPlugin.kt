@@ -2,18 +2,19 @@
 //
 // SPDX-License-Identifier: MIT
 
-package com.nogipx.rpc_dart_wasm
+package dev.nogipx.rpc_dart_wasm
 
 import android.content.Context
 import androidx.core.content.ContextCompat
-import androidx.javascriptengine.IsolateTerminatedException
 import androidx.javascriptengine.JavaScriptIsolate
 import androidx.javascriptengine.JavaScriptSandbox
+import androidx.javascriptengine.Message
+import androidx.javascriptengine.MessagePort
 import androidx.javascriptengine.TerminationInfo
 import io.flutter.embedding.engine.plugins.FlutterPlugin
-import io.flutter.plugin.common.BinaryMessenger
-import io.flutter.plugin.common.MethodCall
-import io.flutter.plugin.common.MethodChannel
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,16 +23,100 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.yield
-import java.nio.ByteBuffer
-import java.security.SecureRandom
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 
-class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
-    private lateinit var channel: MethodChannel
-    private lateinit var messenger: BinaryMessenger
+class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
+    private lateinit var binding: FlutterPlugin.FlutterPluginBinding
+    private val ports = mutableMapOf<String, SendWindow>()
+    private val receivers = mutableMapOf<String, Receiver>()
+
+    // MessagePort.postMessage returns before JS consumes a batch. Keep the
+    // Dart pump moving until either budget is reached. The port delivers
+    // receipts in FIFO order and Dart has at most one suspended send.
+    private class SendWindow(private val port: MessagePort) {
+        private val sizes = ArrayDeque<Int>()
+        private var total = 0L
+        private val full get() = total >= 1024 * 1024 || sizes.size >= 64
+        private var room: CompletableDeferred<Unit>? = null
+
+        suspend fun post(bytes: ByteArray) {
+            sizes.addLast(bytes.size)
+            total += bytes.size
+            port.postMessage(Message.createArrayBufferMessage(bytes))
+            if (full) {
+                val wait = CompletableDeferred<Unit>()
+                room = wait
+                wait.await()
+            }
+        }
+
+        fun ack() {
+            total -= sizes.removeFirstOrNull() ?: return
+            if (!full) release()
+        }
+
+        fun close() {
+            release()
+            port.close()
+        }
+
+        private fun release() {
+            room?.complete(Unit)
+            room = null
+        }
+    }
+
+    // One JNI callback at a time per guest. Coalesce only data already waiting
+    // for Dart, without a timer or an extra copy for a single port message.
+    private inner class Receiver(val id: String, val events: WasmEvents) {
+        private val serial = Mutex()
+        private var pending: Batch? = null
+
+        fun receive(bytes: ByteArray) {
+            val current = pending
+            if (current != null && current.add(bytes)) return
+            val batch = Batch(bytes)
+            pending = batch
+            scope.launch {
+                serial.withLock {
+                    if (pending === batch) pending = null
+                    withContext(Dispatchers.Default) { events.incoming(id, batch.bytes()) }
+                }
+            }
+        }
+
+        fun emit(action: suspend WasmEvents.() -> Unit) {
+            pending = null
+            scope.launch { serial.withLock { events.action() } }
+        }
+    }
+
+    private class Batch(first: ByteArray) {
+        private val chunks = mutableListOf(first)
+        private var size = first.size
+
+        fun add(bytes: ByteArray): Boolean {
+            if (chunks.size >= 64 || bytes.size > 65536 - size) return false
+            chunks.add(bytes)
+            size += bytes.size
+            return true
+        }
+
+        fun bytes(): ByteArray {
+            if (chunks.size == 1) return chunks.first()
+            val data = ByteArray(size)
+            var offset = 0
+            for (chunk in chunks) {
+                chunk.copyInto(data, offset)
+                offset += chunk.size
+            }
+            return data
+        }
+    }
+
     private lateinit var context: Context
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val runtimes = mutableMapOf<String, JavaScriptIsolate>()
@@ -47,22 +132,17 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        channel = MethodChannel(binding.binaryMessenger, "rpc_dart_wasm")
-        channel.setMethodCallHandler(this)
-        messenger = binding.binaryMessenger
+        this.binding = binding
+        WasmHostRegistrar().register(this, binding)
         context = binding.applicationContext
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        channel.setMethodCallHandler(null)
+        WasmHostRegistrar().unregister(this, binding)
         scope.cancel()
         driverWakers.values.forEach { it.complete(Unit) }
         driverWakers.clear()
-        runtimes.keys.forEach { runtimeId ->
-            messenger.setMessageHandler(runtimeTxChannel(runtimeId), null)
-        }
-        // Each close guarded, as closeRuntime guards its own: one isolate that
-        // throws must not leave the rest, and the sandbox, open.
+        runtimes.keys.toList().forEach(::releasePort)
         val closing = runtimes.values.toList()
         runtimes.clear()
         closing.forEach {
@@ -81,28 +161,17 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         sandboxFuture = null
     }
 
-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
-        scope.launch {
-            try {
-                when (call.method) {
-                    "checkSupport" -> result.success(checkSupport())
-                    "loadRuntime" -> result.success(loadRuntime(
-                        call.argument("wasm"),
-                        call.argument("mjs"),
-                        call.argument<String>("jsBootPrefix") ?: "",
-                        call.argument<String>("runtimeId"),
-                    ))
-                    "closeRuntime" -> {
-                        closeRuntime(call.argument<String>("runtimeId")!!)
-                        result.success(null)
-                    }
-                    else -> result.notImplemented()
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("RpcDartWasm", "Error in ${call.method}", e)
-                result.error("RPC_WASM_ERROR", e.message, e.stackTraceToString())
-            }
-        }
+    override suspend fun loadJsRuntime(
+        runtimeId: String, code: String, scripts: List<Map<String, String>>, jsBootPrefix: String
+    ): Map<String, Any?> = mapOf("error" to "JS guests require macOS")
+
+    override suspend fun checkSupport(): Map<String, Any?> =
+        withContext(Dispatchers.Main.immediate) { probe() }
+
+    override suspend fun loadRuntime(
+        runtimeId: String, wasm: ByteArray, mjs: String, jsBootPrefix: String
+    ): Map<String, Any?> = withContext(Dispatchers.Main.immediate) {
+        boot(wasm, mjs, jsBootPrefix, runtimeId)
     }
 
     private suspend fun ensureSandbox(): JavaScriptSandbox {
@@ -138,13 +207,15 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
     }
 
-    private suspend fun checkSupport(): Map<String, Any> {
+    private suspend fun probe(): Map<String, Any> {
         val results = mutableMapOf<String, Any>()
         val supported = JavaScriptSandbox.isSupported()
         results["jsEngineAvailable"] = supported
         if (!supported) return results
 
         val sb = ensureSandbox()
+        results["messagePortsSupported"] =
+            sb.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_MESSAGE_PORTS)
         results["wasmCompilationSupported"] =
             sb.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_WASM_COMPILATION)
         results["namedDataSupported"] =
@@ -176,167 +247,28 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         return results
     }
 
-    private suspend fun loadRuntime(
-        wasmBytes: ByteArray?,
-        mjsCode: String?,
-        jsBootPrefix: String,
-        requestedId: String?,
-    ): Map<String, Any?> {
-        if (wasmBytes == null || mjsCode == null) {
-            return mapOf("error" to "Missing wasm or mjs data")
-        }
-
-        val sb = ensureSandbox()
-        if (!sb.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_WASM_COMPILATION)) {
-            return mapOf("runtimeId" to null, "error" to "JS_FEATURE_WASM_COMPILATION is not supported")
-        }
-        if (!sb.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_PROVIDE_CONSUME_ARRAY_BUFFER)) {
-            return mapOf("error" to "Named data API not supported")
-        }
-
-        // Checked BEFORE anything is allocated: the isolate, its channel and
-        // the named data would all have to be torn down again, and the answer
-        // does not depend on any of them.
-        val plainJs = stripModuleSyntax(mjsCode)
-        val leftover = unstrippedModuleSyntax(plainJs)
-        if (leftover != null) {
-            return mapOf(
-                "runtimeId" to null,
-                "error" to "The dart2wasm glue uses module syntax this plugin " +
-                    "does not strip, so it cannot run as a classic script: " +
-                    "\"$leftover\". The strip handles `export async function`, " +
-                    "`export const`, `export function` and `export class`; " +
-                    "a newer Dart SDK emitting another form needs " +
-                    "stripModuleSyntax updated.",
-            )
-        }
-
-        // Dart chooses the id so it can install its channel handlers BEFORE the
-        // boot below pushes what the guest sent; Flutter buffers one message per
-        // channel with no handler.
-        val runtimeId = requestedId?.takeIf { it.isNotEmpty() && !runtimes.containsKey(it) }
-            ?: UUID.randomUUID().toString()
-        val isolate = sb.createIsolate()
-        runtimes[runtimeId] = isolate
-        // The only signal for a death while the driver is PARKED: with no timer
-        // pending it waits on its waker and evaluates nothing, so no evaluation
-        // is in flight to fail. A sandbox process killed then went unreported,
-        // and every call waited out its own deadline. An ordinary close removes
-        // the id first, so reportDeath ignores the callback it causes.
-        isolate.addOnTerminatedCallback(ContextCompat.getMainExecutor(context)) { info ->
-            if (info.status == TerminationInfo.STATUS_SANDBOX_DEAD) dropDeadSandbox(sb)
-            reportDeath(runtimeId, info.toString())
-        }
-        val bootScript = """
-            var globalThis = this;
-            var _rpcWasmOutbox = [];
-            var _rpcWasmBootError = null;
-            var _rpcWasmBootTrace = null;
-            var _rpcWasmBootPhase = 'init';
-            var _timerId = 0;
-            var _timers = {};
-            // Onto the ENGINE's microtask queue, through a promise job. A queue
-            // of our own, drained only on a timer tick or an inbound frame, held
-            // every Dart continuation a native promise resumed: the engine runs
-            // that resumption, and nothing drained what it scheduled until the
-            // next tick -- on an idle runtime, never.
-            function queueMicrotask(fn) {
-              Promise.resolve().then(function() {
-                try { fn(); } catch(e) { console.error(e); }
-              });
+    private val portBridge = """
+            function _rpcWasmSendBytes(bytes) {
+              var buffer = bytes.buffer;
+              if (bytes.byteOffset !== 0 || bytes.byteLength !== buffer.byteLength) {
+                buffer = buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+              }
+              _rpcPort.postMessage(buffer);
             }
-            function _flushMicrotasks() {
-              // Every timer and every inbound frame ends here, so a receiver the
-              // guest installed in either gets the frames held for it.
-              _rpcWasmDeliverEarly();
-            }
-            var _rpcConsoleLog = [];
-            var console = {
-              log: function() { _rpcConsoleLog.push('I:' + Array.prototype.join.call(arguments, ' ')); },
-              warn: function() { _rpcConsoleLog.push('W:' + Array.prototype.join.call(arguments, ' ')); },
-              error: function() { _rpcConsoleLog.push('E:' + Array.prototype.join.call(arguments, ' ')); },
-              info: function() { _rpcConsoleLog.push('I:' + Array.prototype.join.call(arguments, ' ')); },
-              debug: function() { _rpcConsoleLog.push('D:' + Array.prototype.join.call(arguments, ' ')); }
+            _rpcPort.onmessage = function(event) {
+              try {
+                _rpcWasmReceiveBytes(new Uint8Array(event.data));
+                _rpcPort.postMessage('ack');
+              } catch (e) {
+                _rpcPort.postMessage('error: ' + e);
+              }
             };
-            function _rpcDrainConsole() {
-              if (_rpcConsoleLog.length === 0) return '';
-              var out = _rpcConsoleLog.join('\n');
-              _rpcConsoleLog = [];
-              return out;
-            }
-            // dart2wasm's glue calls `performance.now()` for Stopwatch and for
-            // anything else on the high-resolution clock. JavaScriptSandbox is
-            // a bare V8 isolate with no `performance` global, so a guest that
-            // used a Stopwatch died here with an opaque "Internal server error"
-            // -- while the SAME guest worked on iOS, where WKWebView supplies
-            // the real thing. Measured: Timer(1ms..1000ms) reported lag on iOS
-            // and threw on Android.
-            //
-            // Date.now() is millisecond-resolution where the real API is
-            // microsecond, so a guest measuring sub-millisecond intervals sees
-            // 0 rather than a wrong number. That is the honest floor available
-            // in this sandbox.
-            if (typeof performance === 'undefined') {
-              var performance = { now: function() { return Date.now(); } };
-            }
-            function _rpcTimerFn(fn, args) {
-              return args.length === 0 ? fn : function() { fn.apply(null, args); };
-            }
-            function setTimeout(fn, ms) {
-              var id = ++_timerId;
-              var f = _rpcTimerFn(fn, Array.prototype.slice.call(arguments, 2));
-              _timers[id] = { fn: f, interval: false, ms: ms || 0, next: Date.now() + (ms || 0) };
-              return id;
-            }
-            // A zero interval is held at 16 ms: the driver evaluates a tick per
-            // deadline, so 0 would spin it with no pause at all.
-            function setInterval(fn, ms) {
-              var id = ++_timerId;
-              var f = _rpcTimerFn(fn, Array.prototype.slice.call(arguments, 2));
-              _timers[id] = { fn: f, interval: true, ms: ms || 16, next: Date.now() + (ms || 16) };
-              return id;
-            }
-            function clearInterval(id) { delete _timers[id]; }
-            function clearTimeout(id) { delete _timers[id]; }
-            // Due timers fire as a browser fires them: in deadline order, ties
-            // in creation order, and the microtasks one schedules run before
-            // the next -- the `await` yields to the engine's microtask queue,
-            // where dart2wasm drains every pending Dart microtask in one job.
-            // The driver awaits the returned promise.
-            async function _tickAndReportNext() {
-              var now = Date.now();
-              var due = [];
-              var ids = Object.keys(_timers);
-              for (var i = 0; i < ids.length; i++) {
-                var t = _timers[ids[i]];
-                if (t && now >= t.next) due.push({ id: +ids[i], t: t });
-              }
-              due.sort(function(a, b) { return (a.t.next - b.t.next) || (a.id - b.id); });
-              for (var i = 0; i < due.length; i++) {
-                var id = due[i].id, t = due[i].t;
-                // Cleared by a timer that ran before it.
-                if (_timers[id] !== t) continue;
-                if (t.interval) {
-                  t.next = now + t.ms;
-                } else {
-                  delete _timers[id];
-                }
-                try { t.fn(); } catch(e) { console.error(e); }
-                await null;
-              }
-              _flushMicrotasks();
-              now = Date.now();
-              var minDelay = Infinity;
-              ids = Object.keys(_timers);
-              for (var i = 0; i < ids.length; i++) {
-                var t = _timers[ids[i]];
-                if (t) {
-                  var d = t.next - now;
-                  if (d < minDelay) minDelay = d;
-                }
-              }
-              return minDelay === Infinity ? 'null' : '' + Math.max(0, minDelay);
-            }
+    """.trimIndent()
+
+    // WebViews without sandbox ports return strings from evaluations.
+    // Keep this codec out of the port runtime.
+    private val evaluationBridge = """
+            var _rpcWasmOutbox = [];
             var _b64c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
             var _b64lookup = (function() {
               var l = {};
@@ -388,7 +320,6 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // 4 so each half is independently decodable base64.
             var _rpcOutboxBudget = 4194304;
             function _rpcWasmDrainOutbox() {
-              if (_rpcRequestEntropy()) return '!';
               if (_rpcWasmOutbox.length === 0) return '';
               var out = [], used = 0;
               while (_rpcWasmOutbox.length > 0) {
@@ -408,6 +339,171 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
               }
               return out.join('\n');
             }
+    """.trimIndent()
+
+    private suspend fun boot(
+        wasmBytes: ByteArray,
+        mjsCode: String,
+        jsBootPrefix: String,
+        requestedId: String,
+    ): Map<String, Any?> {
+        val sb = ensureSandbox()
+        if (!sb.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_WASM_COMPILATION)) {
+            return mapOf("runtimeId" to null, "error" to "JS_FEATURE_WASM_COMPILATION is not supported")
+        }
+        if (!sb.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_PROVIDE_CONSUME_ARRAY_BUFFER)) {
+            return mapOf("error" to "Named data API not supported")
+        }
+
+        val usePort = sb.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_MESSAGE_PORTS)
+        val plainJs = stripModuleSyntax(mjsCode)
+        val leftover = unstrippedModuleSyntax(plainJs)
+        if (leftover != null) {
+            return mapOf(
+                "runtimeId" to null,
+                "error" to "The dart2wasm glue uses module syntax this plugin " +
+                    "does not strip, so it cannot run as a classic script: " +
+                    "\"$leftover\". The strip handles `export async function`, " +
+                    "`export const`, `export function` and `export class`; " +
+                    "a newer Dart SDK emitting another form needs " +
+                    "stripModuleSyntax updated.",
+            )
+        }
+
+        val runtimeId = requestedId.takeIf { it.isNotEmpty() && !runtimes.containsKey(it) }
+            ?: UUID.randomUUID().toString()
+        val isolate = sb.createIsolate()
+        runtimes[runtimeId] = isolate
+        // The only signal for a death while the driver is PARKED: with no timer
+        // pending it waits on its waker and evaluates nothing, so no evaluation
+        // is in flight to fail. A sandbox process killed then went unreported,
+        // and every call waited out its own deadline. An ordinary close removes
+        // the id first, so reportDeath ignores the callback it causes.
+        isolate.addOnTerminatedCallback(ContextCompat.getMainExecutor(context)) { info ->
+            if (info.status == TerminationInfo.STATUS_SANDBOX_DEAD) dropDeadSandbox(sb)
+            reportDeath(runtimeId, info.toString())
+        }
+        val byteBridge = if (usePort) portBridge else evaluationBridge
+        val bootScript = """
+            var globalThis = this;
+            // Schedule a driver turn only for work that needs the host.
+            var _rpcWakePending = false;
+            function _rpcWake() {
+              if (_rpcWakePending) return;
+              _rpcWakePending = true;
+              if (typeof _rpcPort !== 'undefined') _rpcPort.postMessage('wake');
+            }
+            var _rpcWasmBootError = null;
+            var _rpcWasmBootTrace = null;
+            var _rpcWasmBootPhase = 'init';
+            var _timerId = 0;
+            var _timers = {};
+            // Onto the ENGINE's microtask queue, through a promise job. A queue
+            // of our own, drained only on a timer tick or an inbound frame, held
+            // every Dart continuation a native promise resumed: the engine runs
+            // that resumption, and nothing drained what it scheduled until the
+            // next tick -- on an idle runtime, never.
+            function queueMicrotask(fn) {
+              Promise.resolve().then(function() {
+                try { fn(); } catch(e) { console.error(e); }
+              });
+            }
+            function _flushMicrotasks() {
+              // Every timer and every inbound frame ends here, so a receiver the
+              // guest installed in either gets the frames held for it.
+              _rpcWasmDeliverEarly();
+            }
+            var _rpcConsoleLog = [];
+            var console = {
+              log: function() { _rpcWake(); _rpcConsoleLog.push('I:' + Array.prototype.join.call(arguments, ' ')); },
+              warn: function() { _rpcWake(); _rpcConsoleLog.push('W:' + Array.prototype.join.call(arguments, ' ')); },
+              error: function() { _rpcWake(); _rpcConsoleLog.push('E:' + Array.prototype.join.call(arguments, ' ')); },
+              info: function() { _rpcWake(); _rpcConsoleLog.push('I:' + Array.prototype.join.call(arguments, ' ')); },
+              debug: function() { _rpcWake(); _rpcConsoleLog.push('D:' + Array.prototype.join.call(arguments, ' ')); }
+            };
+            function _rpcDrainConsole() {
+              if (_rpcConsoleLog.length === 0) return '';
+              var out = _rpcConsoleLog.join('\n');
+              _rpcConsoleLog = [];
+              return out;
+            }
+            // dart2wasm's glue calls `performance.now()` for Stopwatch and for
+            // anything else on the high-resolution clock. JavaScriptSandbox is
+            // a bare V8 isolate with no `performance` global, so a guest that
+            // used a Stopwatch died here with an opaque "Internal server error"
+            // -- while the SAME guest worked on iOS, where WKWebView supplies
+            // the real thing. Measured: Timer(1ms..1000ms) reported lag on iOS
+            // and threw on Android.
+            //
+            // Date.now() is millisecond-resolution where the real API is
+            // microsecond, so a guest measuring sub-millisecond intervals sees
+            // 0 rather than a wrong number. That is the honest floor available
+            // in this sandbox.
+            if (typeof performance === 'undefined') {
+              var performance = { now: function() { return Date.now(); } };
+            }
+            function _rpcTimerFn(fn, args) {
+              return args.length === 0 ? fn : function() { fn.apply(null, args); };
+            }
+            function setTimeout(fn, ms) {
+              _rpcWake();
+              var id = ++_timerId;
+              var f = _rpcTimerFn(fn, Array.prototype.slice.call(arguments, 2));
+              _timers[id] = { fn: f, interval: false, ms: ms || 0, next: Date.now() + (ms || 0) };
+              return id;
+            }
+            // A zero interval is held at 16 ms: the driver evaluates a tick per
+            // deadline, so 0 would spin it with no pause at all.
+            function setInterval(fn, ms) {
+              _rpcWake();
+              var id = ++_timerId;
+              var f = _rpcTimerFn(fn, Array.prototype.slice.call(arguments, 2));
+              _timers[id] = { fn: f, interval: true, ms: ms || 16, next: Date.now() + (ms || 16) };
+              return id;
+            }
+            function clearInterval(id) { delete _timers[id]; }
+            function clearTimeout(id) { delete _timers[id]; }
+            // Due timers fire as a browser fires them: in deadline order, ties
+            // in creation order, and the microtasks one schedules run before
+            // the next -- the `await` yields to the engine's microtask queue,
+            // where dart2wasm drains every pending Dart microtask in one job.
+            // The driver awaits the returned promise.
+            async function _tickAndReportNext() {
+              _rpcWakePending = false;
+              var now = Date.now();
+              var due = [];
+              var ids = Object.keys(_timers);
+              for (var i = 0; i < ids.length; i++) {
+                var t = _timers[ids[i]];
+                if (t && now >= t.next) due.push({ id: +ids[i], t: t });
+              }
+              due.sort(function(a, b) { return (a.t.next - b.t.next) || (a.id - b.id); });
+              for (var i = 0; i < due.length; i++) {
+                var id = due[i].id, t = due[i].t;
+                // Cleared by a timer that ran before it.
+                if (_timers[id] !== t) continue;
+                if (t.interval) {
+                  t.next = now + t.ms;
+                } else {
+                  delete _timers[id];
+                }
+                try { t.fn(); } catch(e) { console.error(e); }
+                await null;
+              }
+              _flushMicrotasks();
+              now = Date.now();
+              var minDelay = Infinity;
+              ids = Object.keys(_timers);
+              for (var i = 0; i < ids.length; i++) {
+                var t = _timers[ids[i]];
+                if (t) {
+                  var d = t.next - now;
+                  if (d < minDelay) minDelay = d;
+                }
+              }
+              return minDelay === Infinity ? 'null' : '' + Math.max(0, minDelay);
+            }
+            $byteBridge
             // Frames that arrive before the guest has installed its receiver --
             // it may await before RpcWasm.run -- are held, not dropped: the first
             // is usually the host's flow-control window grant.
@@ -433,9 +529,6 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 _rpcWasmEarly.push(bytes);
               }
               _flushMicrotasks();
-            }
-            function _rpcWasmReceiveBytesB64(b64) {
-              _rpcWasmReceiveBytes(_base64ToBytes(b64));
             }
             $jsBootPrefix
             $plainJs
@@ -469,10 +562,36 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             // Inside the try with the boot itself, so a throw from either one
             // is cleaned up below: Dart, told the load failed, never asks for
             // the runtime to be closed.
-            registerByteChannel(runtimeId)
+            val events = checkNotNull(WasmEventsRegistrar().getInstance(binding)) {
+                "Missing Dart runtime event receiver"
+            }
+            val receiver = Receiver(runtimeId, events)
+            receivers[runtimeId] = receiver
+            if (usePort) {
+                val port = isolate.createMessageChannel(
+                    "rpc", ContextCompat.getMainExecutor(context)
+                ) { message ->
+                    if (runtimes[runtimeId] !== isolate) return@createMessageChannel
+                    if (message.type == Message.TYPE_ARRAY_BUFFER) {
+                        receiver.receive(message.arrayBuffer)
+                    } else if (message.string == "ack") {
+                        ports[runtimeId]?.ack()
+                    } else if (message.string == "wake") {
+                        wakeDriver(runtimeId)
+                    } else {
+                        reportDeath(runtimeId, message.string)
+                    }
+                }
+                ports[runtimeId] = SendWindow(port)
+            }
             installEntropySource(isolate)
             isolate.provideNamedData("rpc_wasm_module", wasmBytes)
             val evalResult = withTimeoutOrNull(30_000) {
+                if (usePort) {
+                    isolate.evaluateJavaScriptAsync(
+                        "var _rpcPort; android.getNamedPort('rpc').then(function(p) { _rpcPort = p; return 'ok'; })"
+                    ).await()
+                }
                 isolate.evaluateJavaScriptAsync(bootScript).await()
             } ?: throw Exception("boot_timeout: no response within 30s")
             drainAndPush(runtimeId)
@@ -500,7 +619,7 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 "Runtime boot failed: $runtimeId jsError=$jsError",
                 e,
             )
-            messenger.setMessageHandler(runtimeTxChannel(runtimeId), null)
+            releasePort(runtimeId)
             runtimes.remove(runtimeId)?.close()
             mapOf(
                 "runtimeId" to null,
@@ -541,6 +660,7 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 new Uint8Array(view.buffer, view.byteOffset, size).set(bytes.subarray(offset, offset + size));
                 bytes.fill(0, offset, offset + size);
                 offset += size;
+                if (bytes.length - offset <= 65536 && !pending) _rpcWake();
                 return view;
               };
               return 'yes';
@@ -599,17 +719,13 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     /// Tells Dart the runtime is gone and releases its slot.
     private fun reportDeath(runtimeId: String, reason: String) {
         if (!runtimes.containsKey(runtimeId)) return
-        messenger.setMessageHandler(runtimeTxChannel(runtimeId), null)
+        receivers[runtimeId]?.emit { died(runtimeId, reason.toByteArray()) }
+        releasePort(runtimeId)
         try {
             runtimes.remove(runtimeId)?.close()
         } catch (e: Exception) {
             android.util.Log.w("RpcDartWasm", "Isolate close for $runtimeId: ${e.message}")
         }
-        val bytes = reason.toByteArray(Charsets.UTF_8)
-        val buffer = ByteBuffer.allocateDirect(bytes.size)
-        buffer.put(bytes)
-        messenger.send(runtimeDiedChannel(runtimeId), buffer)
-        // A parked driver would otherwise wait on its waker forever.
         wakeDriver(runtimeId)
     }
 
@@ -626,14 +742,25 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     // MARK: - Byte transport
 
-    private suspend fun forwardBytesToRuntime(runtimeId: String, bytes: ByteArray) {
-        val isolate = runtimes[runtimeId] ?: return
-        try {
-            evaluateForward(isolate, bytes)
-        } finally {
-            // In a finally: a forward that throws must still wake the driver,
-            // or a parked one never notices anything.
-            wakeDriver(runtimeId)
+    override suspend fun sendBytes(runtimeId: String, bytes: ByteArray) {
+        withContext(Dispatchers.Main.immediate) {
+            val isolate = runtimes[runtimeId] ?: return@withContext
+            val window = ports[runtimeId]
+            if (window != null) {
+                window.post(bytes)
+            } else {
+                try {
+                    evaluateForward(isolate, bytes)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    reportDeath(runtimeId, e.message ?: e.toString())
+                } finally {
+                    // Without a port, a parked driver needs an explicit wake
+                    // to discover replies and newly scheduled timers.
+                    wakeDriver(runtimeId)
+                }
+            }
         }
     }
 
@@ -650,65 +777,42 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             """.trimIndent()).await()
         } else {
             val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-            isolate.evaluateJavaScriptAsync("_rpcWasmReceiveBytesB64('$b64')").await()
+            isolate.evaluateJavaScriptAsync("_rpcWasmReceiveBytes(_base64ToBytes('$b64'))").await()
         }
+    }
+
+    private fun releasePort(runtimeId: String) {
+        receivers.remove(runtimeId)
+        ports.remove(runtimeId)?.close()
     }
 
     private suspend fun drainAndPush(runtimeId: String) {
         val isolate = runtimes[runtimeId] ?: return
+        val logs = isolate.evaluateJavaScriptAsync(
+            "(_rpcRequestEntropy() ? '1' : '0') + _rpcDrainConsole()"
+        ).await()
+        if (logs.startsWith("1")) refillEntropy(isolate)
+        if (logs.length > 1) receivers[runtimeId]?.emit { console(runtimeId, logs.substring(1).toByteArray()) }
+        if (runtimeId !in ports && runtimes[runtimeId] === isolate) drainOutbox(runtimeId, isolate)
+    }
 
-        val consoleLogs = isolate.evaluateJavaScriptAsync("_rpcDrainConsole()").await()
-        if (consoleLogs.isNotEmpty()) {
-            sendConsoleLog(runtimeId, consoleLogs)
-        }
-
-        // Keep draining: the outbox now hands back a bounded slice per call, so
-        // one tick must not leave a partially drained frame sitting there --
-        // the peer would wait on bytes the guest has already produced. Bounded
-        // so a guest that produces during the drain cannot pin the loop here.
-        var rounds = 0
-        var sentSinceYield = 0
-        while (rounds++ < 64) {
+    private suspend fun drainOutbox(runtimeId: String, isolate: JavaScriptIsolate) {
+        val receiver = receivers[runtimeId] ?: return
+        repeat(64) {
             val raw = isolate.evaluateJavaScriptAsync("_rpcWasmDrainOutbox()").await()
-            if (raw.isEmpty()) return
-            if (raw == "!") {
-                refillEntropy(isolate)
-                continue
-            }
-
-            for (b64 in raw.split('\n')) {
-                if (b64.isEmpty()) continue
-                val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-                sendRuntimeBytes(runtimeId, bytes)
-                // Give the main thread back every so often. Each send runs the
-                // Dart handler right here, on this thread, and Dart's microtasks
-                // -- where the transport hands a frame to its consumer -- only run
-                // once this task returns. Without the yield one drain delivered
-                // thousands of frames before the consumer saw any, and the host's
-                // per-stream cap (maxBufferedMessagesPerStream, 1024 by default)
-                // failed the call. 256 keeps that lag well under the default at a
-                // fraction of the cost of yielding per frame.
-                if (++sentSinceYield >= 256) {
-                    sentSinceYield = 0
-                    yield()
+            if (raw.isEmpty() || runtimes[runtimeId] !== isolate) return
+            for (chunk in raw.lineSequence()) {
+                if (chunk.isNotEmpty()) {
+                    receiver.receive(android.util.Base64.decode(chunk, android.util.Base64.DEFAULT))
                 }
             }
         }
-        // Still more queued after the cap: come straight back rather than
-        // sleeping on the next timer deadline.
+        // Resume immediately if this turn reached the drain limit.
         wakeDriver(runtimeId)
     }
 
-    private fun sendConsoleLog(runtimeId: String, log: String) {
-        val channel = "rpc_dart_wasm/$runtimeId/console"
-        val bytes = log.toByteArray(Charsets.UTF_8)
-        val buffer = java.nio.ByteBuffer.allocateDirect(bytes.size)
-        buffer.put(bytes)
-        messenger.send(channel, buffer)
-    }
-
-    private fun closeRuntime(runtimeId: String) {
-        messenger.setMessageHandler(runtimeTxChannel(runtimeId), null)
+    override fun closeRuntime(runtimeId: String) {
+        releasePort(runtimeId)
         wakeDriver(runtimeId)
         try {
             runtimes.remove(runtimeId)?.close()
@@ -716,67 +820,6 @@ class RpcDartWasmPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             android.util.Log.w("RpcDartWasm", "Isolate close for $runtimeId: ${e.message}")
         }
     }
-
-    private fun registerByteChannel(runtimeId: String) {
-        messenger.setMessageHandler(runtimeTxChannel(runtimeId)) { message, reply ->
-            val bytes = message?.let { buffer ->
-                val copy = buffer.asReadOnlyBuffer()
-                copy.rewind()
-                val data = ByteArray(copy.remaining())
-                copy.get(data)
-                data
-            }
-
-            scope.launch {
-                try {
-                    if (bytes != null) {
-                        forwardBytesToRuntime(runtimeId, bytes)
-                    }
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // KILLED THE APP before this catch existed. Closing the
-                    // isolate completes every in-flight evaluateJavaScriptAsync
-                    // with IsolateTerminatedException, and a forward started
-                    // just before close() resumes HERE -- a StandaloneCoroutine
-                    // on Dispatchers.Main with only a `finally`, so the throw
-                    // was uncaught:
-                    //
-                    //   FATAL EXCEPTION: main
-                    //   androidx.javascriptengine.IsolateTerminatedException:
-                    //     isolate closed
-                    //
-                    // An ordinary close with traffic in flight is the common
-                    // case, not an edge one: the last thing an endpoint does is
-                    // send, then close.
-                    android.util.Log.w(
-                        "RpcDartWasm",
-                        "Forward to $runtimeId dropped: ${e.message}",
-                    )
-                    // A runtime that died under the forward is reported here,
-                    // not left for a driver that may be parked. After an
-                    // ordinary close the id is already gone and this is a no-op.
-                    if (e is IsolateTerminatedException) {
-                        reportDeath(runtimeId, e.message ?: e.toString())
-                    }
-                } finally {
-                    reply.reply(null)
-                }
-            }
-        }
-    }
-
-    private fun sendRuntimeBytes(runtimeId: String, bytes: ByteArray) {
-        val buffer = ByteBuffer.allocateDirect(bytes.size)
-        buffer.put(bytes)
-        messenger.send(runtimeRxChannel(runtimeId), buffer)
-    }
-
-    private fun runtimeTxChannel(runtimeId: String) = "rpc_dart_wasm/$runtimeId/outgoing"
-
-    private fun runtimeRxChannel(runtimeId: String) = "rpc_dart_wasm/$runtimeId/incoming"
-
-    private fun runtimeDiedChannel(runtimeId: String) = "rpc_dart_wasm/$runtimeId/died"
 
     private fun stripModuleSyntax(code: String): String = code
         .replace("export async function ", "async function ")

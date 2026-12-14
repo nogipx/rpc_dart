@@ -10,14 +10,14 @@ homepage: https://rpc.nogipx.dev
 issue_tracker: https://github.com/nogipx/rpc_dart/issues
 
 environment:
-  sdk: ^3.10.1
-  flutter: '>=3.35.0'
+  sdk: ^3.13.0
+  flutter: '>=3.50.0'
 
 flutter:
   plugin:
     platforms:
       android:
-        package: com.nogipx.rpc_dart_wasm
+        package: dev.nogipx.rpc_dart_wasm
         pluginClass: RpcDartWasmPlugin
       ios:
         pluginClass: RpcDartWasmPlugin
@@ -29,12 +29,23 @@ topics:
   - wasm
 
 dependencies:
+  ffi: ^2.2.0
   flutter:
     sdk: flutter
+  jni: ^1.2.1
+  meta: ^1.19.0
+  objective_c: ^9.6.4
   rpc_dart: '>=7.0.0 <8.0.0'
 
 dev_dependencies:
+  ffigen: ^22.0.0
   flutter_test:
     sdk: flutter
+  jnigen: ^1.1.1
   lints: ^6.0.0
+  path: ^1.9.1
+  pigeon: 30.0.4
+  pub_semver: ^2.2.1
+  swift2objc: ^0.3.1
+  swiftgen: ^0.2.0
   test: ^1.25.6

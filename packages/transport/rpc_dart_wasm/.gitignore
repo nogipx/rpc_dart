@@ -7,3 +7,6 @@
 build/
 coverage/
 pubspec.lock
+
+# Temporary Swift object emitted by FFIgen.
+macos/rpc_dart_wasm/Sources/rpc_dart_wasm_objc_gen/*.o

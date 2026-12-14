@@ -14,9 +14,9 @@ EXTERNAL SOURCES:
     :path: Flutter/ephemeral/.symlinks/plugins/rpc_dart_wasm/macos
 
 SPEC CHECKSUMS:
-  FlutterMacOS: d0db08ddef1a9af05a5ec4b724367152bb0500b1
-  rpc_dart_wasm: 56bb0f9edd306b2040d23412811f3b2b4a45fcef
+  FlutterMacOS: c232990155153907050900a2e175c7773903ba4e
+  rpc_dart_wasm: 7af4bd1e153eda22f3a28ceb88f81b4afbcb8ac5
 
-PODFILE CHECKSUM: 54d867c82ac51cbd61b565781b9fada492027009
+PODFILE CHECKSUM: 1e95c36afbfd1cb6423ceca4de7a8e1b256fb6ac
 
-COCOAPODS: 1.11.3
+COCOAPODS: 1.17.0

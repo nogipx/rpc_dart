@@ -10,59 +10,76 @@ import Security
 /// The macOS backend: a guest compiled to JavaScript (`dart compile js`), each
 /// in a JavaScriptCore context of its own, on a queue of its own.
 ///
-/// The byte channels are the iOS and Android backends' own, so the Dart bridge
-/// is the same: `rpc_dart_wasm/<id>/outgoing` (host to guest, a send answered
-/// once the guest has room), `incoming` (guest to host), `console` (`L:text`)
-/// and `died`. A context lives in this process and does not die on its own, so
-/// nothing is ever sent on `died`; a host's close releases it.
-///
 /// WASM guests are not run here: whether a JSContext runs WasmGC is not
 /// something this plugin has measured, and a load that fails later blaming
 /// something else is worse than a clear no now.
-public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
-    private var messenger: FlutterBinaryMessenger?
+public class RpcDartWasmPlugin: NSObject, FlutterPlugin, WasmHost {
+    private var registrar: FlutterPluginRegistrar!
     private var runtimes: [String: JsRuntime] = [:]
 
     public static func register(with registrar: FlutterPluginRegistrar) {
-        let channel = FlutterMethodChannel(name: "rpc_dart_wasm", binaryMessenger: registrar.messenger)
         let instance = RpcDartWasmPlugin()
-        instance.messenger = registrar.messenger
-        registrar.addMethodCallDelegate(instance, channel: channel)
+        instance.registrar = registrar
+        WasmHostSetup.register(api: instance, registrar: registrar)
+        registrar.publish(Registration(instance))
     }
 
-    public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-        switch call.method {
-        case "checkSupport":
-            result([
-                "jsEngineAvailable": true,
-                "hasWebAssembly": false,
-                "wasmGC": "NOT_SUPPORTED",
-                "jsGuest": true,
-                "engine": "JavaScriptCore",
-            ] as [String: Any])
-        case "loadRuntime":
-            result([
-                "runtimeId": nil,
-                "error": "WASM guests do not run on macOS; load a guest compiled to "
-                    + "JavaScript with RpcFlutterWasmBridge.loadJs",
-            ] as [String: Any?])
-        case "loadJsRuntime":
-            let args = call.arguments as? [String: Any] ?? [:]
-            loadJs(
-                code: args["code"] as? String,
-                scripts: (args["scripts"] as? [[String: Any]] ?? []).map {
-                    (name: $0["name"] as? String ?? "script", code: $0["code"] as? String ?? "")
-                },
-                prefix: args["jsBootPrefix"] as? String ?? "",
-                requestedId: args["runtimeId"] as? String,
-                result: result
-            )
-        case "closeRuntime":
-            let args = call.arguments as? [String: Any]
-            closeRuntime(runtimeId: args?["runtimeId"] as? String ?? "")
-            result(nil)
-        default:
-            result(FlutterMethodNotImplemented)
+    // FlutterMacOS clears published values during engine shutdown. Pigeon
+    // holds a strong reference to its host, so the host cannot use its own
+    // deinit to unregister itself.
+    private final class Registration: NSObject {
+        let host: RpcDartWasmPlugin
+
+        init(_ host: RpcDartWasmPlugin) {
+            self.host = host
+        }
+
+        deinit {
+            WasmHostSetup.unregister(api: host, registrar: host.registrar)
+            for runtime in host.runtimes.values { runtime.close() }
+            host.runtimes.removeAll()
+            host.registrar = nil
+        }
+    }
+
+    typealias Reply = (Result<[String: Any?], Error>) -> Void
+
+    func sendBytes(runtimeId: String, bytes: [UInt8], completion: @escaping (Result<Void, Error>) -> Void) {
+        DispatchQueue.main.async {
+            guard let runtime = self.runtimes[runtimeId] else {
+                completion(.success(()))
+                return
+            }
+            runtime.enqueue(Data(bytes)) { completion(.success(())) }
+        }
+    }
+
+    func closeRuntime(runtimeId: String) {
+        if Thread.isMainThread {
+            runtimes.removeValue(forKey: runtimeId)?.close()
+        } else {
+            DispatchQueue.main.sync { self.runtimes.removeValue(forKey: runtimeId)?.close() }
+        }
+    }
+
+    func checkSupport(completion: @escaping Reply) {
+        completion(.success([
+            "jsEngineAvailable": true, "hasWebAssembly": false, "wasmGC": "NOT_SUPPORTED",
+            "jsGuest": true, "engine": "JavaScriptCore",
+        ]))
+    }
+
+    func loadRuntime(runtimeId: String, wasm: [UInt8], mjs: String, jsBootPrefix: String,
+                     completion: @escaping Reply) {
+        completion(.success(["error": "WASM guests do not run on macOS; use RpcFlutterWasmBridge.loadJs"]))
+    }
+
+    func loadJsRuntime(runtimeId: String, code: String, scripts: [[String: String]],
+                       jsBootPrefix: String, completion: @escaping Reply) {
+        DispatchQueue.main.async {
+            self.loadJs(code: code, scripts: scripts.map {
+                (name: $0["name"] ?? "script", code: $0["code"] ?? "")
+            }, prefix: jsBootPrefix, requestedId: runtimeId) { completion(.success($0)) }
         }
     }
 
@@ -71,25 +88,21 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
         scripts: [(name: String, code: String)],
         prefix: String,
         requestedId: String?,
-        result: @escaping FlutterResult
+        result: @escaping ([String: Any?]) -> Void
     ) {
         guard let code else {
             result(["runtimeId": nil, "error": "Missing the guest's code"] as [String: Any?])
             return
         }
-        guard let messenger else {
-            result(["runtimeId": nil, "error": "No binary messenger"] as [String: Any?])
+        guard let registrar, let events = WasmEventsRegistrar.getInstance(registrar: registrar) else {
+            result(["error": "Missing Dart runtime event receiver"])
             return
         }
-        // Dart chose the id so its channel handlers are up BEFORE the guest
-        // boots: what the guest sends during its main reaches Dart before this
-        // call returns.
         let runtimeId = (requestedId?.isEmpty == false && runtimes[requestedId!] == nil)
             ? requestedId!
             : UUID().uuidString
-        let runtime = JsRuntime(runtimeId: runtimeId, messenger: messenger)
+        let runtime = JsRuntime(runtimeId: runtimeId, events: events)
         runtimes[runtimeId] = runtime
-        registerByteChannel(runtimeId: runtimeId)
         runtime.boot(prefix: prefix, code: code, scripts: scripts) { [weak self] error in
             guard let self else { return }
             if let error {
@@ -101,38 +114,28 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin {
         }
     }
 
-    private func closeRuntime(runtimeId: String) {
-        messenger?.setMessageHandlerOnChannel(JsRuntime.txChannel(runtimeId), binaryMessageHandler: nil)
-        runtimes.removeValue(forKey: runtimeId)?.close()
-    }
-
-    private func registerByteChannel(runtimeId: String) {
-        messenger?.setMessageHandlerOnChannel(
-            JsRuntime.txChannel(runtimeId),
-            binaryMessageHandler: { [weak self] message, reply in
-                guard let self, let message, let runtime = self.runtimes[runtimeId] else {
-                    reply(nil)
-                    return
-                }
-                runtime.enqueue(message) { reply(nil) }
-            }
-        )
-    }
 }
 
-/// One guest: its context, its timers, and the frames held for it.
-private final class JsRuntime: @unchecked Sendable {
-    static func txChannel(_ id: String) -> String { "rpc_dart_wasm/\(id)/outgoing" }
-    static func rxChannel(_ id: String) -> String { "rpc_dart_wasm/\(id)/incoming" }
-    static func consoleChannel(_ id: String) -> String { "rpc_dart_wasm/\(id)/console" }
-
+private final class JsRuntime {
     /// Held frames past which the host's sends are answered only once the
     /// guest has taken them: the host sends one batch and awaits its answer,
     /// so holding it is what bounds the queue.
     static let queueLimitBytes = 1024 * 1024
 
     let runtimeId: String
-    private let messenger: FlutterBinaryMessenger
+    private let events: WasmEvents
+    private var delivery: Task<Void, Never>?
+
+    // Each callback suspends while Dart consumes the event. Chain them on
+    // the main queue to preserve byte order and deliver death last.
+    private func emit(_ send: @escaping (WasmEvents, String) async throws -> Void) {
+        let previous = delivery
+        delivery = Task { @MainActor [events, runtimeId] in
+            await previous?.value
+            do { try await send(events, runtimeId) }
+            catch { NSLog("[RpcDartWasm] Event delivery failed: %@", String(describing: error)) }
+        }
+    }
     private let queue: DispatchQueue
 
     // Everything below is touched on [queue] only.
@@ -152,9 +155,9 @@ private final class JsRuntime: @unchecked Sendable {
     private var booting = true
     private var bootError: String?
 
-    init(runtimeId: String, messenger: FlutterBinaryMessenger) {
+    init(runtimeId: String, events: WasmEvents) {
         self.runtimeId = runtimeId
-        self.messenger = messenger
+        self.events = events
         self.queue = DispatchQueue(label: "rpc_dart_wasm.\(runtimeId)", qos: .userInitiated)
     }
 
@@ -246,9 +249,8 @@ private final class JsRuntime: @unchecked Sendable {
 
     /// A frame from the guest, to Dart, in order.
     private func toHost(_ data: Data) {
-        let channel = Self.rxChannel(runtimeId)
-        DispatchQueue.main.async { [messenger] in
-            messenger.send(onChannel: channel, message: data)
+        DispatchQueue.main.async {
+            self.emit { try await $0.incoming(runtimeId: $1, bytes: Array(data)) }
         }
     }
 
@@ -296,10 +298,9 @@ private final class JsRuntime: @unchecked Sendable {
     // MARK: Console and timers
 
     private func console(_ level: String, _ text: String) {
-        let channel = Self.consoleChannel(runtimeId)
-        guard let data = "\(level):\(text)".data(using: .utf8) else { return }
-        DispatchQueue.main.async { [messenger] in
-            messenger.send(onChannel: channel, message: data)
+        let data = Data("\(level):\(text)".utf8)
+        DispatchQueue.main.async {
+            self.emit { try await $0.console(runtimeId: $1, bytes: Array(data)) }
         }
     }
 

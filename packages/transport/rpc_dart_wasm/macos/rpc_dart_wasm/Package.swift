@@ -13,13 +13,15 @@ let package = Package(
     products: [
         .library(name: "rpc-dart-wasm", targets: ["rpc_dart_wasm"])
     ],
-    // No FlutterFramework package: Flutter 3.38, the SDK this repository pins,
-    // does not make one, and the app target links FlutterMacOS either way.
-    dependencies: [],
+    dependencies: [.package(name: "FlutterFramework", path: "../FlutterFramework")],
     targets: [
+        .target(name: "rpc_dart_wasm_objc_gen", publicHeadersPath: "."),
         .target(
             name: "rpc_dart_wasm",
-            dependencies: [],
+            dependencies: [
+                "rpc_dart_wasm_objc_gen",
+                .product(name: "FlutterFramework", package: "FlutterFramework"),
+            ],
             resources: [
                 .process("PrivacyInfo.xcprivacy")
             ]

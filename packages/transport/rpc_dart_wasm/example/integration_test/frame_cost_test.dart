@@ -4,11 +4,8 @@
 
 // What one RPC over this bridge COSTS, so the README can say it.
 //
-// The number people need before choosing this transport is not throughput, it
-// is per-call latency: every frame crosses a process boundary (a Binder round
-// trip into the JavaScriptSandbox on Android, a fetch through a scheme handler
-// on iOS) and then a driver tick. A guess is worth nothing here, and the README
-// currently gives none.
+// Measure the complete host-to-guest round trip including the native
+// bindings and the sandbox or WebKit process boundary.
 //
 // Round-trip is measured, not one-way: it is what a caller experiences and the
 // only thing measurable without clocks on both sides of the boundary.

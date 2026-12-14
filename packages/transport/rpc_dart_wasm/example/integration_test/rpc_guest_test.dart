@@ -52,7 +52,7 @@ void main() {
     // WITNESS. Cancellation used to `await _sendCancellationToServer(...)`
     // before delivering the error to its own consumer, so a send that never
     // completed took the local error with it. Only wasm could reach it: only
-    // its bridge send awaits a Flutter platform-channel reply, and close()
+    // its bridge send can wait for room in the native queue, and close()
     // tears the transport down underneath that await.
     //
     //   websocket / isolate : RpcCancelledException
@@ -201,9 +201,7 @@ void main() {
     _,
   ) async {
     // 4 MiB from inside the guest, through the framing layer, over the native
-    // bridge. On Android this crosses the bounded outbox drain added in round
-    // 185, and it is the first time a frame that size has been REASSEMBLED
-    // rather than echoed as opaque bytes.
+    // bridge, and back into the host frame decoder.
     final c = await _connect();
 
     const n = 4 * 1024 * 1024;
