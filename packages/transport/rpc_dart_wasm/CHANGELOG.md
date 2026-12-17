@@ -4,6 +4,12 @@ SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 SPDX-License-Identifier: MIT
 -->
 
+## 0.4.2
+
+- Keep the detached WKWebView responsive on iOS 17 and later. Previously,
+  WebKit could suspend an idle guest while the app was in the foreground,
+  causing the next RPC to time out.
+
 ## 0.4.1
 
 - Android ignores callbacks from closed JavaScript isolates so a previous
