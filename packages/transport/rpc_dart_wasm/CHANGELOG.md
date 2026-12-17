@@ -4,6 +4,13 @@ SPDX-FileCopyrightText: 2026 Karim "nogipx" Mamatkazin <nogipx@gmail.com>
 SPDX-License-Identifier: MIT
 -->
 
+## 0.4.1
+
+- Android ignores callbacks from closed JavaScript isolates so a previous
+  runtime cannot interrupt its replacement during reload.
+- Android release builds now include the annotation dependency R8 needs to
+  resolve Guava's `AbstractFuture` without extra host configuration.
+
 ## 0.4.0
 
 ### Breaking changes

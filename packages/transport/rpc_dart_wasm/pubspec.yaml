@@ -4,7 +4,7 @@
 
 name: rpc_dart_wasm
 description: Runtime-agnostic guest bridge transport for rpc_dart — turns any byte-level bridge to a WASM or JS guest into an IRpcTransport.
-version: 0.4.0
+version: 0.4.1
 repository: https://github.com/nogipx/rpc_dart.git
 homepage: https://rpc.nogipx.dev
 issue_tracker: https://github.com/nogipx/rpc_dart/issues
