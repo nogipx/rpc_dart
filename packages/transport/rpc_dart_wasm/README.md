@@ -219,10 +219,12 @@ and `.mjs` together. Test that pair on your oldest supported WebView.
 
 ### Idle guests and timer latency
 
-The iOS host runs guests in a detached `WKWebView`. On iOS 17 and later the
-host disables WebKit's inactive scheduling policy so that a foreground app
-can still reach an idle guest. iOS can still suspend the app in the background.
-Close bridges when their guests are no longer needed.
+When a Flutter view is available at guest startup, the iOS host attaches a
+zero-sized, noninteractive `WKWebView` behind it so WebKit follows the app
+back to the foreground. On iOS 17 and later the host also disables WebKit's
+inactive scheduling policy to keep idle guests responsive. iOS can still
+suspend the app in the background. A headless engine has no window to follow.
+Closing the last guest removes the web view.
 
 The following measurements cover timer lag during active execution. Each
 cell reports the median of ten samples clocked inside the guest.

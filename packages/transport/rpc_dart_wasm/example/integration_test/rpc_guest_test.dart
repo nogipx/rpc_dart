@@ -193,7 +193,7 @@ void main() {
     }
 
     expect(await echo('before'), 'echo:before');
-    // Leave the detached WebView idle with no guest timers to wake it up.
+    // Leave the offscreen WebView idle with no guest timers to wake it up.
     await Future<void>.delayed(const Duration(seconds: 7));
     expect(await echo('after'), 'echo:after');
   }, timeout: const Timeout(Duration(minutes: 2)));

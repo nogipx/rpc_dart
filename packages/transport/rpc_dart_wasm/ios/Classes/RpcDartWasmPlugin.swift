@@ -17,6 +17,9 @@ public class RpcDartWasmPlugin: NSObject, FlutterPlugin, WasmHost {
     public static func register(with registrar: FlutterPluginRegistrar) {
         let instance = RpcDartWasmPlugin()
         instance.registrar = registrar
+        instance.container.hostView = { [weak instance] in
+            instance?.registrar?.viewController?.viewIfLoaded
+        }
         WasmHostSetup.register(api: instance, registrar: registrar)
         registrar.publish(instance)
     }
@@ -576,11 +579,13 @@ private final class RuntimeContainer: NSObject, WKURLSchemeHandler, WKScriptMess
     private var view: WKWebView?
     private var ready = false
 
+    var hostView: (() -> UIView?)?
+
     func attach(_ guest: WasmRuntime) {
         guests[guest.origin] = guest
         if view == nil {
             let config = WKWebViewConfiguration()
-            // This view stays detached even while the Flutter app is active.
+            // A zero-sized view can be idle even while Flutter is active.
             // Suspending it after idle stops the guest's receive loop.
             if #available(iOS 17.0, *) {
                 config.preferences.inactiveSchedulingPolicy = .none
@@ -590,6 +595,11 @@ private final class RuntimeContainer: NSObject, WKURLSchemeHandler, WKScriptMess
                 config.userContentController.add(self, name: name)
             }
             let webView = WKWebView(frame: .zero, configuration: config)
+            // Let WebKit follow this engine's window through background and
+            // foreground transitions. A detached view can stay suspended.
+            webView.isUserInteractionEnabled = false
+            webView.accessibilityElementsHidden = true
+            hostView?()?.insertSubview(webView, at: 0)
             view = webView
             webView.navigationDelegate = self
             webView.loadHTMLString("<html><body></body></html>", baseURL: URL(string: "rpc-wasm://container/"))
@@ -626,6 +636,7 @@ private final class RuntimeContainer: NSObject, WKURLSchemeHandler, WKScriptMess
         view?.navigationDelegate = nil
         view?.configuration.userContentController.removeAllScriptMessageHandlers()
         view?.stopLoading()
+        view?.removeFromSuperview()
         view = nil
     }
 

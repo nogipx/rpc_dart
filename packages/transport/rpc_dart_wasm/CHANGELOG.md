@@ -6,9 +6,9 @@ SPDX-License-Identifier: MIT
 
 ## 0.4.2
 
-- Keep the detached WKWebView responsive on iOS 17 and later. Previously,
-  WebKit could suspend an idle guest while the app was in the foreground,
-  causing the next RPC to time out.
+- Keep idle guests responsive on iOS 17 and later. Attach the offscreen
+  WKWebView to the Flutter view when available so RPC continues working
+  after the app returns from the background.
 
 ## 0.4.1
 
