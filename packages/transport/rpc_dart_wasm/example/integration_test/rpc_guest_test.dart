@@ -174,6 +174,30 @@ void main() {
     await c.bridge.close();
   }, timeout: const Timeout(Duration(minutes: 5)));
 
+  testWidgets('the guest answers RPC after idle', (_) async {
+    final c = await _connect();
+    addTearDown(c.bridge.close);
+    addTearDown(c.caller.close);
+
+    Future<String> echo(String value) async {
+      final reply = await c.caller
+          .unary<RpcString, RpcString>(
+            serviceName: 'Echo',
+            methodName: 'Say',
+            request: value.rpc,
+            requestCodec: _codec,
+            responseCodec: _codec,
+          )
+          .timeout(const Duration(seconds: 5));
+      return reply.value;
+    }
+
+    expect(await echo('before'), 'echo:before');
+    // Leave the detached WebView idle with no guest timers to wake it up.
+    await Future<void>.delayed(const Duration(seconds: 7));
+    expect(await echo('after'), 'echo:after');
+  }, timeout: const Timeout(Duration(minutes: 2)));
+
   testWidgets('a server stream arrives in order and completes', (_) async {
     final c = await _connect();
 

@@ -217,12 +217,15 @@ dependencies and builds the Flutter app with Flutter 3.50. For your own
 guests, compile with a compatible Dart SDK and ship the resulting `.wasm`
 and `.mjs` together. Test that pair on your oldest supported WebView.
 
-### Guest timers are not throttled
+### Idle guests and timer latency
 
-The iOS guest runs in a `WKWebView` that is never added to a view hierarchy, so
-its page is permanently hidden — and WebKit throttles timers in hidden pages.
-Measured lag over the requested delay, ten samples each, clocked inside the
-guest:
+The iOS host runs guests in a detached `WKWebView`. On iOS 17 and later the
+host disables WebKit's inactive scheduling policy so that a foreground app
+can still reach an idle guest. iOS can still suspend the app in the background.
+Close bridges when their guests are no longer needed.
+
+The following measurements cover timer lag during active execution. Each
+cell reports the median of ten samples clocked inside the guest.
 
 | delay          | Android median | iOS median | macOS median |
 | -------------- | -------------- | ---------- | ------------ |

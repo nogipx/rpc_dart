@@ -580,6 +580,11 @@ private final class RuntimeContainer: NSObject, WKURLSchemeHandler, WKScriptMess
         guests[guest.origin] = guest
         if view == nil {
             let config = WKWebViewConfiguration()
+            // This view stays detached even while the Flutter app is active.
+            // Suspending it after idle stops the guest's receive loop.
+            if #available(iOS 17.0, *) {
+                config.preferences.inactiveSchedulingPolicy = .none
+            }
             config.setURLSchemeHandler(self, forURLScheme: "rpc-wasm")
             for name in ["rpcBoot", "rpcConsole"] {
                 config.userContentController.add(self, name: name)
