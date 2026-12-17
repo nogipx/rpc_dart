@@ -381,7 +381,7 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
         // the id first, so reportDeath ignores the callback it causes.
         isolate.addOnTerminatedCallback(ContextCompat.getMainExecutor(context)) { info ->
             if (info.status == TerminationInfo.STATUS_SANDBOX_DEAD) dropDeadSandbox(sb)
-            reportDeath(runtimeId, info.toString())
+            reportDeath(runtimeId, isolate, info.toString())
         }
         val byteBridge = if (usePort) portBridge else evaluationBridge
         val bootScript = """
@@ -579,7 +579,7 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
                     } else if (message.string == "wake") {
                         wakeDriver(runtimeId)
                     } else {
-                        reportDeath(runtimeId, message.string)
+                        reportDeath(runtimeId, isolate, message.string)
                     }
                 }
                 ports[runtimeId] = SendWindow(port)
@@ -594,9 +594,9 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
                 }
                 isolate.evaluateJavaScriptAsync(bootScript).await()
             } ?: throw Exception("boot_timeout: no response within 30s")
-            drainAndPush(runtimeId)
+            drainAndPush(runtimeId, isolate)
             android.util.Log.d("RpcDartWasm", "Runtime $runtimeId booted: ${evalResult.take(100)}")
-            startDriver(runtimeId)
+            startDriver(runtimeId, isolate)
             mapOf("runtimeId" to runtimeId, "error" to null)
         } catch (e: Exception) {
             // `_rpcWasmBootError` is only ever set inside the boot IIFE's own
@@ -619,8 +619,10 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
                 "Runtime boot failed: $runtimeId jsError=$jsError",
                 e,
             )
-            releasePort(runtimeId)
-            runtimes.remove(runtimeId)?.close()
+            if (runtimes[runtimeId] === isolate) {
+                releasePort(runtimeId)
+                runtimes.remove(runtimeId)?.close()
+            }
             mapOf(
                 "runtimeId" to null,
                 "error" to (jsError ?: e.message ?: e.toString()),
@@ -679,46 +681,45 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
 
     // MARK: - Driver loop
 
-    private fun startDriver(runtimeId: String) {
+    private fun startDriver(runtimeId: String, isolate: JavaScriptIsolate) {
         scope.launch {
-            while (runtimes.containsKey(runtimeId)) {
+            while (runtimes[runtimeId] === isolate) {
+                val waker = CompletableDeferred<Unit>()
+                driverWakers[runtimeId] = waker
                 try {
-                    val waker = CompletableDeferred<Unit>()
-                    driverWakers[runtimeId] = waker
-
-                    val nextDeadlineMs = tickAndDrain(runtimeId)
-
-                    if (waker.isCompleted) {
-                        driverWakers.remove(runtimeId)
-                        continue
-                    }
+                    val nextDeadlineMs = tickAndDrain(runtimeId, isolate)
+                    if (runtimes[runtimeId] !== isolate) break
+                    if (waker.isCompleted) continue
 
                     if (nextDeadlineMs == null) {
                         waker.await()
                     } else if (nextDeadlineMs > 0) {
                         withTimeoutOrNull(nextDeadlineMs) { waker.await() }
                     }
-                    driverWakers.remove(runtimeId)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    // A normal close can reject an in-flight evaluation. Only the
+                    // current isolate owns this id, its receiver and its waker.
+                    if (runtimes[runtimeId] !== isolate) break
                     android.util.Log.w("RpcDartWasm", "Driver loop error for $runtimeId", e)
                     // The driver used to log and break: the isolate stayed in
                     // `runtimes`, nothing further was evaluated, and Dart was
                     // never told -- so every in-flight call hung. A sandbox that
                     // dies (IsolateTerminatedException, sandbox process killed)
                     // arrives here and nowhere else.
-                    reportDeath(runtimeId, e.message ?: e.toString())
+                    reportDeath(runtimeId, isolate, e.message ?: e.toString())
                     break
+                } finally {
+                    if (driverWakers[runtimeId] === waker) driverWakers.remove(runtimeId)
                 }
             }
-            driverWakers.remove(runtimeId)
         }
     }
 
     /// Tells Dart the runtime is gone and releases its slot.
-    private fun reportDeath(runtimeId: String, reason: String) {
-        if (!runtimes.containsKey(runtimeId)) return
+    private fun reportDeath(runtimeId: String, isolate: JavaScriptIsolate, reason: String) {
+        if (runtimes[runtimeId] !== isolate) return
         receivers[runtimeId]?.emit { died(runtimeId, reason.toByteArray()) }
         releasePort(runtimeId)
         try {
@@ -733,10 +734,9 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
         driverWakers[runtimeId]?.let { if (!it.isCompleted) it.complete(Unit) }
     }
 
-    private suspend fun tickAndDrain(runtimeId: String): Long? {
-        val isolate = runtimes[runtimeId] ?: return null
+    private suspend fun tickAndDrain(runtimeId: String, isolate: JavaScriptIsolate): Long? {
         val nextMs = isolate.evaluateJavaScriptAsync("_tickAndReportNext()").await()
-        drainAndPush(runtimeId)
+        drainAndPush(runtimeId, isolate)
         return if (nextMs == "null" || nextMs.isEmpty()) null else nextMs.toLongOrNull()
     }
 
@@ -754,7 +754,7 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    reportDeath(runtimeId, e.message ?: e.toString())
+                    reportDeath(runtimeId, isolate, e.message ?: e.toString())
                 } finally {
                     // Without a port, a parked driver needs an explicit wake
                     // to discover replies and newly scheduled timers.
@@ -786,12 +786,14 @@ class RpcDartWasmPlugin : FlutterPlugin, WasmHost {
         ports.remove(runtimeId)?.close()
     }
 
-    private suspend fun drainAndPush(runtimeId: String) {
-        val isolate = runtimes[runtimeId] ?: return
+    private suspend fun drainAndPush(runtimeId: String, isolate: JavaScriptIsolate) {
+        if (runtimes[runtimeId] !== isolate) return
         val logs = isolate.evaluateJavaScriptAsync(
             "(_rpcRequestEntropy() ? '1' : '0') + _rpcDrainConsole()"
         ).await()
+        if (runtimes[runtimeId] !== isolate) return
         if (logs.startsWith("1")) refillEntropy(isolate)
+        if (runtimes[runtimeId] !== isolate) return
         if (logs.length > 1) receivers[runtimeId]?.emit { console(runtimeId, logs.substring(1).toByteArray()) }
         if (runtimeId !in ports && runtimes[runtimeId] === isolate) drainOutbox(runtimeId, isolate)
     }
